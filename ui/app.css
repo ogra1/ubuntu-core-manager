@@ -935,7 +935,18 @@ padding -> the SMALLEST card where BOTH labels fit one line is 573px
 grey: .p-button--negative:disabled out-specifies the modal-scoped tint.) */
 .ucm-modal--factoryreset .ucm-modal__card { max-width: 37rem; }
 .ucm-factoryreset__radios {
-    display: grid; grid-template-columns: 1fr 1fr;
+    /* round RCV-UI2 (vertical alignment of the two circles). The vanilla
+    .p-radio label is INLINE, so each .p-radio item's height == its label's
+    line box, which differs per string ('Yes — factory reset the device' has
+    descenders, so its line box is 8px taller than 'No — … as it is' —
+    measured items 30.5 vs 38.5px). With the grid's default (stretch) alignment
+    the taller item overflows its track and the two circles (a fixed offset
+    above each label's baseline) land 8px apart. align-items:baseline makes the
+    grid align the two labels' FIRST-LINE baselines, so both circles — each
+    sitting a fixed distance above its baseline — share one horizontal line by
+    construction (and it stays correct if a label ever wraps, since the circle
+    is on the first line). */
+    display: grid; grid-template-columns: 1fr 1fr; align-items: baseline;
     gap: .35rem 1.4rem; margin: .35rem 0 0;
 }
 .ucm-factoryreset__actions {

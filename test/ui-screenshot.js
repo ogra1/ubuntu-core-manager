@@ -8851,7 +8851,12 @@ function mockFactoryJs() {
             confirmDisabled: confirm ? confirm.disabled : null,
             confirmText: confirm ? confirm.textContent : null,
             cardW: modal && modal.querySelector('.ucm-modal__card') ? Math.round(modal.querySelector('.ucm-modal__card').getBoundingClientRect().width) : null,
-            radioTop: (() => { const n = document.querySelector('#factoryResetNo'); const y = document.querySelector('#factoryResetYes'); return n && y ? Math.abs(n.getBoundingClientRect().top - y.getBoundingClientRect().top) < 3 : null; })(),
+            // round RCV-UI2: measure the VISIBLE circles, not the hidden inputs.
+            // The ring is the label's ::before box, a fixed offset above the label's
+            // first-line baseline (top: calc(.932em - 1rem + .15rem), height 1rem).
+            // (The old check read the hidden <input> tops, which coincided even when
+            // the circles were 8px apart — the user-visible misalignment slipped past.)
+            radioTop: (() => { const ring = (id) => { const sp = document.querySelector(id).nextElementSibling; const b = getComputedStyle(sp, '::before'); const r = sp.getBoundingClientRect(); return r.top + parseFloat(b.top) + parseFloat(b.height) / 2; }; const n = ring('#factoryResetNo'); const y = ring('#factoryResetYes'); return Math.abs(n - y) < 2; })(),
             noWrap: (() => { const sp = document.querySelector('#factoryResetYes').nextElementSibling; const lh = parseFloat(getComputedStyle(sp).lineHeight) || 22; return Math.round(sp.getBoundingClientRect().height / lh) === 1; })(),
             radioCols: (() => { const n = document.querySelector('#factoryResetNo'); const y = document.querySelector('#factoryResetYes'); return n && y ? y.getBoundingClientRect().left > n.getBoundingClientRect().right : null; })(),
             actionsRow: (() => { const a = modal ? Array.from(modal.querySelectorAll('.ucm-factoryreset__actions .p-button')) : []; return a.length === 2 ? Math.abs(a[0].getBoundingClientRect().top - a[1].getBoundingClientRect().top) < 3 : null; })(),
