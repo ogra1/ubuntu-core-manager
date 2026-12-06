@@ -1606,6 +1606,47 @@ function ok(name, cond, extra = '') {
         const sc = fs.readFileSync(path.join(__dirname, '..', 'snap', 'snapcraft.yaml'), 'utf8');
         ok('the snap declares the network-setup-control plug as a plug-list entry (the /etc/netplan rw)',
             /\s+-\s+network-setup-control\s*($|\n)/m.test(sc), '');
+        // round QEMU-FALLBACK: the emulated DRM (accelerated qemu) advertises a
+        // render node but rejects Chromium's linear ABGR8888 dmabuf -> SIGTRAP
+        // loop. The launcher must force SwiftShader when systemd-detect-virt
+        // reports a virtualiser (qemu/kvm/...), and must NOT touch the bare
+        // metal / container path (the case list must stay free of 'none' and
+        // 'lxc', else real GPUs get pointlessly software-rasterised).
+        const launcherSrc = sc.slice(sc.indexOf("<<'LAUNCHER'"), sc.indexOf('LAUNCHER\n'));
+        // round QEMU-FALLBACK v3: detection must use PLAIN FILE READS ONLY —
+        // under strict confinement the snap cannot execute host binaries
+        // (systemd-detect-virt -> Permission denied on the device), so the
+        // hypervisor signal is the cpuinfo flag + a DMI product-name fallback.
+        // v4: cpuinfo-ONLY detection — the DMI sysfs files are not readable
+        // from inside the snap on Core (kernel-restricted; no plug helps), so
+        // the DMI branch was dead code there and is gone. The hypervisor
+        // cpuinfo flag needs no plug under the base policy.
+        ok('the launcher detects virtualisation WITHOUT host binaries (cpuinfo read only)',
+            !launcherSrc.includes('systemd-detect-virt')
+            && !launcherSrc.includes('/sys/class/dmi')
+            && launcherSrc.includes('grep -qa hypervisor /proc/cpuinfo')
+            && launcherSrc.includes('--use-angle=swiftshader')
+            && launcherSrc.includes('--disable-gpu'), '');
+        // the tier discriminator (round QEMU-FALLBACK v5, measured on the
+        // device): a virtualised guest WITH a render node (virtio-vga-gl/virgl
+        // — real accelerated GL) keeps the hardware path and only disables the
+        // zero-copy dmabuf import; a virtualised guest WITHOUT one gets
+        // --disable-gpu (the renderer's software compositing) — measured: the
+        // ANGLE+SwiftShader alternative still had the Wayland client killed by
+        // the compositor ("Connection reset by peer" + Mir "error in client
+        // communication"), while plain --disable-gpu starts cleanly.
+        // v6 (measured on the device): under virtualisation the GPU-process
+        // Wayland connection is killed by Mir/frame for BOTH the hardware GL
+        // path (even with zero-copy disabled) and ANGLE/SwiftShader, while
+        // plain --disable-gpu starts — so the virtualised tier is
+        // unconditionally --disable-gpu (no render-node split, no ZeroCopy).
+        ok('the virtualised tier is unconditionally --disable-gpu (measured: Mir kills the GPU-process connection)',
+            /if \[ "\$VIRT" = "yes" \]; then[\s\S]*?EXTRA_ARGS="--disable-gpu"/.test(launcherSrc)
+            && !launcherSrc.includes('--disable-features=ZeroCopy')
+            && !/VIRT="yes"[\s\S]*?RENDER_NODE/.test(launcherSrc), '');
+        ok('the qemu fallback does NOT catch bare metal or lxc (GPU path preserved)',
+            !/hypervisor[^\n]*\|\|[^\n]*\blxc\b/.test(launcherSrc)
+            && !/product_name[^\n]*\blxc\b/i.test(launcherSrc), '');
         // the delete is exposed on the authed bridge AND called by the UI only
         // after the apply change has reached Done (the 48a idiom) — a failed /
         // rolled-back apply must leave the first-boot seed in place.
