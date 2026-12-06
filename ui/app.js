@@ -360,12 +360,26 @@ function updateLockChrome() {
 
 /* ----------------------------- auth (local) ------------------------------ */
 
+/* The password policy is owned by main.js (passwordPolicyError, exported for
+   the integration tests); this is the renderer MIRROR for inline form UX —
+   the same house pattern as the old length check (validate here for the
+   message, main.js still rejects at the IPC). Keep the rules in sync. */
+function pwPolicyError(pw) {
+    if (pw.length < 8 || pw.length > 128) return 'Password must be 8–128 characters.';
+    if (!/[0-9]/.test(pw)) return 'Include at least one number.';
+    if (!/[A-Z]/.test(pw)) return 'Include at least one uppercase letter.';
+    if (!/[a-z]/.test(pw)) return 'Include at least one lowercase letter.';
+    if (!/[^A-Za-z0-9 ]/.test(pw)) return 'Include at least one special character.';
+    return null;
+}
+
 async function doCreatePassword() {
     const pw = $('#setupPassword').value;
     const confirm = $('#setupConfirm').value;
     let ok = true;
-    if (pw.length < 8 || pw.length > 128) {
-        setFieldState('setupPasswordGroup', 'error', 'Password must be 8–128 characters.');
+    const pwErr = pwPolicyError(pw);
+    if (pwErr) {
+        setFieldState('setupPasswordGroup', 'error', pwErr);
         ok = false;
     } else setFieldState('setupPasswordGroup', 'valid');
     if (confirm !== pw) {

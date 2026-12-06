@@ -93,10 +93,31 @@ function ok(name, cond, extra = '') {
     console.log('\n[3a] LOCAL admin gate (offline; the UI lock screen)');
     const s0 = m.authStatus();
     ok('first boot: not initialized', s0.initialized === false && s0.authenticated === false, JSON.stringify(s0));
+    // round PW-POLICY: the policy is a pure exported function first...
+    ok('policy: compliant password returns null', m.passwordPolicyError('Correct1#horse') === null);
+    ok('policy: rejects short (even when otherwise compliant)', /8–128/.test(m.passwordPolicyError('Cor1#x') || ''), String(m.passwordPolicyError('Cor1#x')));
+    ok('policy: rejects no digit', /number/.test(m.passwordPolicyError('Correct#horse') || ''));
+    ok('policy: rejects no uppercase', /uppercase/.test(m.passwordPolicyError('correct1#horse') || ''));
+    ok('policy: rejects no lowercase', /lowercase/.test(m.passwordPolicyError('CORRECT1#HORSE') || ''));
+    ok('policy: rejects no special char', /special/.test(m.passwordPolicyError('Correct1horse') || ''));
+    ok('policy: space does not count as special', /special/.test(m.passwordPolicyError('Correct1 horse') || ''));
+    ok('policy: non-string rejected', !!m.passwordPolicyError(42));
+    // ...and create enforces it (the IPC must not be trusted; the reset flow
+    // re-enters setup, so the post-reset password passes the SAME gate).
+    for (const [pw, re, lbl] of [
+        ['Orrect#horse', /number/, 'no digit'],
+        ['correct1#horse', /uppercase/, 'no uppercase'],
+        ['CORRECT1#HORSE', /lowercase/, 'no lowercase'],
+        ['Correct1horse', /special/, 'no special'],
+    ]) {
+        let e2 = null;
+        try { await m.createLocalPassword(pw); } catch (e) { e2 = e; }
+        ok('create rejects weak password (' + lbl + ')', !!e2 && re.test(e2.message), e2 && e2.message);
+    }
     let shortErr = null;
     try { await m.createLocalPassword('short'); } catch (e) { shortErr = e; }
     ok('reject short password on create', !!shortErr && /8–128/.test(shortErr.message), shortErr && shortErr.message);
-    const sc = await m.createLocalPassword('correct-horse-battery');
+    const sc = await m.createLocalPassword('Correct1#horse');
     ok('create -> initialized + authenticated', sc.initialized === true && sc.authenticated === true, JSON.stringify(sc));
     ok('cred file is 0600 and hashed (no plaintext)', (() => {
         const f = path.join(STATE, 'admin.cred');
@@ -104,10 +125,10 @@ function ok(name, cond, extra = '') {
         const mode = (fs.statSync(f).mode & 0o777);
         const cred = JSON.parse(fs.readFileSync(f, 'utf8'));
         return mode === 0o600 && cred.algo === 'scrypt' && cred.salt && cred.hash
-            && !JSON.stringify(cred).includes('correct-horse-battery');
+            && !JSON.stringify(cred).includes('Correct1#horse');
     })());
     let dupErr = null;
-    try { await m.createLocalPassword('another-pass'); } catch (e) { dupErr = e; }
+    try { await m.createLocalPassword('Another-1pass'); } catch (e) { dupErr = e; }
     ok('second create rejected (password exists)', !!dupErr && /already exists/.test(dupErr.message), dupErr && dupErr.message);
     // simulate a lock + re-login
     await m.logoutLocal();
@@ -118,7 +139,7 @@ function ok(name, cond, extra = '') {
     let badPw = null;
     try { await m.loginLocal('wrong-password'); } catch (e) { badPw = e; }
     ok('reject wrong password on login', !!badPw && /incorrect password/.test(badPw.message), badPw && badPw.message);
-    const re = await m.loginLocal('correct-horse-battery');
+    const re = await m.loginLocal('Correct1#horse');
     ok('correct password re-enters (offline; no socket hit)', re.authenticated === true);
     const localHits = state.requests.filter((r) => r.path === '/v2/login').length;
     ok('local login never touched the snapd store endpoint', localHits === 0, String(localHits));
@@ -708,10 +729,10 @@ function ok(name, cond, extra = '') {
             ok('serial-assertion handler registered (round SER: sys:serial read-only, like sys:model)',
                 !!handlers['sys:serial']);
             if (handlers['auth:create']) {
-                const r = await new Promise((res) => handlers['auth:create'](null, 'testpass-123').then(res));
+                const r = await new Promise((res) => handlers['auth:create'](null, 'Testpass-123#').then(res));
                 ok('auth:create returns guard result (no .then-on-sync crash)',
                     r && r.ok === true && r.result && r.result.authenticated === true, JSON.stringify(r));
-                const r2 = await new Promise((res) => handlers['auth:login'](null, 'testpass-123').then(res));
+                const r2 = await new Promise((res) => handlers['auth:login'](null, 'Testpass-123#').then(res));
                 ok('auth:login returns guard result', r2 && r2.ok === true && r2.result.authenticated === true, JSON.stringify(r2));
                 const r3 = await new Promise((res) => handlers['auth:logout'](null).then(res));
                 ok('auth:logout returns guard result', r3 && r3.ok === true && r3.result.authenticated === false, JSON.stringify(r3));
@@ -719,7 +740,7 @@ function ok(name, cond, extra = '') {
                 // Inactivity-timer contract: login arms a 15-min countdown; an
                 // activity beacon (mouse/keyboard) resets it to the FULL 15 min.
                 if (handlers['auth:login'] && events['session:activity']) {
-                    const r4 = await new Promise((res) => handlers['auth:login'](null, 'testpass-123').then(res));
+                    const r4 = await new Promise((res) => handlers['auth:login'](null, 'Testpass-123#').then(res));
                     await new Promise((res) => setTimeout(res, 150)); // let the countdown advance
                     const before = mw.authStatus().expiresAt;
                     events['session:activity'](); // simulate the UI beacon
@@ -865,7 +886,7 @@ function ok(name, cond, extra = '') {
                     const rBad = await new Promise((res) => handlers['auth:reset'](null, 'wrong-password').then(res));
                     ok('auth:reset rejects an incorrect password (session kept)',
                         rBad.ok === false && /incorrect password/.test(rBad.error), JSON.stringify(rBad));
-                    const rReset = await new Promise((res) => handlers['auth:reset'](null, 'testpass-123').then(res));
+                    const rReset = await new Promise((res) => handlers['auth:reset'](null, 'Testpass-123#').then(res));
                     ok('auth:reset wipes the credential (guarded by the current password)',
                         rReset.ok === true && rReset.result.initialized === false && rReset.result.authenticated === false,
                         JSON.stringify(rReset));
@@ -885,7 +906,7 @@ function ok(name, cond, extra = '') {
                     const rKmA = await new Promise((res) => handlers['keymaps:apply'](null, 'us').then(res));
                     ok('keymaps:apply gate: FIRST BOOT (no local password) is allowed — the layout precedes the password',
                         rKmA.ok === true && rKmA.result && !rKmA.result.id, JSON.stringify(rKmA));
-                    await new Promise((res) => handlers['auth:create'](null, 'testpass-123').then(res));
+                    await new Promise((res) => handlers['auth:create'](null, 'Testpass-123#').then(res));
                     const rKmB = await new Promise((res) => handlers['keymaps:apply'](null, 'us').then(res));
                     ok('keymaps:apply gate: an authenticated console is allowed (requireAuth)',
                         rKmB.ok === true && rKmB.result && !rKmB.result.id, JSON.stringify(rKmB));
@@ -909,7 +930,7 @@ function ok(name, cond, extra = '') {
                         rF0.ok === true && rF0.result === false, JSON.stringify(rF0));
                     // locked-out console: initialized (a password exists) but
                     // not authenticated -> the door is closed, requireAuth.
-                    await new Promise((res) => handlers['auth:create'](null, 'testpass-123').then(res));
+                    await new Promise((res) => handlers['auth:create'](null, 'Testpass-123#').then(res));
                     await new Promise((res) => handlers['auth:logout'](null).then(res));
                     const rF1 = await new Promise((res) => handlers['keymaps:set-flag'](null).then(res));
                     ok('keymaps:set-flag is refused for a locked-out console (initialized, not authenticated — the door is closed)',
@@ -921,8 +942,8 @@ function ok(name, cond, extra = '') {
                     // local password) — the door is OPEN again: the setup
                     // screen must be able to set the flag while creating the
                     // password (the layout step precedes the password).
-                    await new Promise((res) => handlers['auth:login'](null, 'testpass-123').then(res));
-                    const rF3 = await new Promise((res) => handlers['auth:reset'](null, 'testpass-123').then(res));
+                    await new Promise((res) => handlers['auth:login'](null, 'Testpass-123#').then(res));
+                    const rF3 = await new Promise((res) => handlers['auth:reset'](null, 'Testpass-123#').then(res));
                     ok('auth:reset restores first boot (the door re-opens)',
                         rF3.ok === true && rF3.result.initialized === false, JSON.stringify(rF3));
                     const rF4 = await new Promise((res) => handlers['keymaps:set-flag'](null).then(res));
@@ -935,14 +956,14 @@ function ok(name, cond, extra = '') {
                     // is not admin.cred — a reset must not un-ask the
                     // layout): create the credential, reset it again, the
                     // flag stays.
-                    await new Promise((res) => handlers['auth:create'](null, 'testpass-123').then(res));
-                    const rF6 = await new Promise((res) => handlers['auth:reset'](null, 'testpass-123').then(res));
+                    await new Promise((res) => handlers['auth:create'](null, 'Testpass-123#').then(res));
+                    const rF6 = await new Promise((res) => handlers['auth:reset'](null, 'Testpass-123#').then(res));
                     ok('a second reset (the user-visible one) wipes the password and the flag SURVIVES it',
                         rF6.ok === true && rF6.result.initialized === false && mw.readKmFlag() === true, JSON.stringify(rF6));
                     // restore a logged-in console for the downstream [11]/
                     // [11.5] sections (they log out in too, but the door
                     // state here must be first-boot, not a stale session).
-                    await new Promise((res) => handlers['auth:create'](null, 'testpass-123').then(res));
+                    await new Promise((res) => handlers['auth:create'](null, 'Testpass-123#').then(res));
                 } else {
                     ok('keymaps:flag handler registered (round KM part 3)', false);
                 }

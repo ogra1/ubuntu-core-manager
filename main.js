@@ -437,15 +437,33 @@ function beginLocalSession() {
     return statusPayload();
 }
 
+/* Password policy for the LOCAL administrator credential. Pure + exported:
+   the renderer mirrors it for inline form UX, but THIS is the gate — the IPC
+   must not be trusted, and a console restart re-enters setup. Enforced in
+   createLocalPassword, so BOTH the first creation AND the post-reset new
+   password (the reset flow re-enters setup) pass the same standard.
+   Rules: 8–128 chars, at least one number, one uppercase letter, one
+   lowercase letter, and one special character (anything not a letter, digit
+   or space). Returns an error message, or null when the password complies. */
+function passwordPolicyError(password) {
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+        return 'password must be 8–128 characters';
+    }
+    if (!/[0-9]/.test(password)) return 'password must include a number';
+    if (!/[A-Z]/.test(password)) return 'password must include an uppercase letter';
+    if (!/[a-z]/.test(password)) return 'password must include a lowercase letter';
+    if (!/[^A-Za-z0-9 ]/.test(password)) return 'password must include a special character';
+    return null;
+}
+
 /**
  * First boot only: create the local administrator password.
  * Rejects if a password already exists (use login, or wipe $SNAP_COMMON
  * admin.cred to reset — there is no offline "forgot password" by design).
  */
 function createLocalPassword(password) {
-    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
-        throw new Error('password must be 8–128 characters');
-    }
+    const polErr = passwordPolicyError(password);
+    if (polErr) throw new Error(polErr);
     if (detectInitialized()) {
         throw new Error('a local administrator password already exists — sign in instead');
     }
@@ -3072,7 +3090,7 @@ const api = {
     readHostStats, readProcNetDev, readCpuUtilization, readNetTraffic,
 
     // local admin gate (the UI lock screen; offline)
-    createLocalPassword, loginLocal, logoutLocal, resetLocalPassword, authStatus, detectInitialized,
+    createLocalPassword, passwordPolicyError, loginLocal, logoutLocal, resetLocalPassword, authStatus, detectInitialized,
     // round 66: the configurable inactivity lock timeout
     getLockTimeout, setLockTimeout, LOCK_TIMEOUTS, DEFAULT_LOCK_TIMEOUT,
     // round A: appearance (light/dark)
@@ -3445,7 +3463,7 @@ function initElectron() {
                             (async () => {
                                 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                                 try {
-                                    await window.ucmCore.auth.create('e2e-probe-password');
+                                    await window.ucmCore.auth.create('E2e-probe-1pass');
                                     await wait(1200);
                                     const pages = [
                                         { name: 'Up', url: ${JSON.stringify(lpUrl)} },

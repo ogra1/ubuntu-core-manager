@@ -119,7 +119,7 @@ parts:
     plugin: dump
     source: .
     override-build: |
-      set -ex
+      set -ex +u
       # workaround for build.snapcraft.io builds
       # https://bugs.launchpad.net/bugs/1886861
       if [ -n "$http_proxy" ]; then
@@ -175,7 +175,7 @@ parts:
       - nodejs
       - npm
     override-build: |
-      set -ex
+      set -ex +u
       # workaround for build.snapcraft.io builds
       # https://bugs.launchpad.net/bugs/1886861
       if [ -n "$http_proxy" ]; then

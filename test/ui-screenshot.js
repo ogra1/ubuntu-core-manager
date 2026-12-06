@@ -7,8 +7,10 @@
  *
  * Mocked auth model:
  *   - local gate: initialized=false initially; create(password) requires
- *     'correct-horse'; login(password) requires 'correct-horse';
- *     reset(password) requires the ACTIVE session + 'correct-horse' and
+ *     'Correct1#horse' AND passes the password policy (round PW-POLICY:
+ *     8-128 chars, a digit, an uppercase, a lowercase, a special char);
+ *     login(password) requires 'Correct1#horse';
+ *     reset(password) requires the ACTIVE session + 'Correct1#horse' and
  *     wipes the credential (next state = first-boot setup).
  *   - store login is NOT used by the UI anymore (model-attachment design);
  *     search/install mocks succeed unauthenticated, like a VM with network.
@@ -312,7 +314,7 @@ function mockFactoryJs() {
         const CHANGES = { svc: 0 };
         let IFC = ${JSON.stringify(IFACES)};
         const NETPLAN = ${JSON.stringify(NETPLAN)};
-        const LOCAL_PW = 'correct-horse';
+        const LOCAL_PW = 'Correct1#horse';
         let localSet = false;
         let localAuthed = false;
         let cpuCalls = 0;
@@ -363,6 +365,17 @@ function mockFactoryJs() {
             auth: {
                 async create(pw) {
                     if (localSet) throw new Error('a local administrator password already exists — sign in instead');
+                    // round PW-POLICY: the mock mirrors the main.js policy
+                    // (the renderer pre-validates too; this is the backstop).
+                    const pol = (function (p) {
+                        if (typeof p !== 'string' || p.length < 8 || p.length > 128) return 'password must be 8\u2013128 characters';
+                        if (!/[0-9]/.test(p)) return 'password must include a number';
+                        if (!/[A-Z]/.test(p)) return 'password must include an uppercase letter';
+                        if (!/[a-z]/.test(p)) return 'password must include a lowercase letter';
+                        if (!/[^A-Za-z0-9 ]/.test(p)) return 'password must include a special character';
+                        return null;
+                    })(pw);
+                    if (pol) throw new Error(pol);
                     if (pw !== LOCAL_PW) throw new Error('simulated: weak password');
                     localSet = true; localAuthed = true;
                     return status();
@@ -1682,8 +1695,30 @@ function mockFactoryJs() {
     // (we are now on step 2 with the device at de/flag-set; the password
     // mismatch validation below continues)
 
-    // mismatch validation (step 2 — the password; one entry, one create)
+    // round PW-POLICY: the help text must state the full policy...
+    const pwHelp = await page.evaluate(() =>
+        (document.querySelector('#setupPasswordForm .p-form-help-text') || {}).textContent || '');
+    if (pwHelp.trim() !== 'At least 8 characters, including one number, one uppercase and one lowercase letter, and one special character.')
+        console.log('PAGE ERROR: round PW-POLICY - the setup help text must state the full policy (got ' + JSON.stringify(pwHelp.trim()) + ')');
+    // ...a weak-but-long password must be REJECTED inline (the old build
+    // accepted 'correct-horse' - 5-class check was the whole ask)...
     await page.type('#setupPassword', 'correct-horse');
+    await page.click('#setupBtn');
+    await wait(400);
+    const pwWeak = await page.evaluate(() => ({
+        err: document.querySelector('#setupPasswordGroup').classList.contains('is-error'),
+        msg: (document.querySelector('#setupPasswordMsg') || {}).textContent || '',
+        onDash: !document.querySelector('#appShell').classList.contains('ucm-hidden'),
+    }));
+    if (pwWeak.err !== true || pwWeak.msg !== 'Include at least one number.')
+        console.log('PAGE ERROR: round PW-POLICY - a weak password must show the inline number error (got ' + JSON.stringify(pwWeak) + ')');
+    if (pwWeak.onDash !== false)
+        console.log('PAGE ERROR: round PW-POLICY - a weak password must NOT create the credential');
+    await page.screenshot({ path: path.join(SHOTS, '2a-setup-weak-password.png') });
+
+    // mismatch validation (step 2 — the password; one entry, one create)
+    await page.click('#setupPassword', { clickCount: 3 });
+    await page.type('#setupPassword', 'Correct1#horse');
     await page.type('#setupConfirm', 'different');
     await page.click('#setupBtn');
     await wait(400);
@@ -1691,7 +1726,7 @@ function mockFactoryJs() {
 
     // fix + create -> console (no store chip in the top bar anymore)
     await page.click('#setupConfirm', { clickCount: 3 });
-    await page.type('#setupConfirm', 'correct-horse');
+    await page.type('#setupConfirm', 'Correct1#horse');
     await page.click('#setupBtn');
     await wait(900);
     await page.screenshot({ path: path.join(SHOTS, '3-dashboard-clean.png'), fullPage: true });
@@ -3016,8 +3051,8 @@ function mockFactoryJs() {
     // correct password (match) -> credential wiped -> first-boot setup again
     await page.click('#resetCurrent', { clickCount: 3 });
     await page.click('#resetConfirm', { clickCount: 3 });
-    await page.type('#resetCurrent', 'correct-horse');
-    await page.type('#resetConfirm', 'correct-horse');
+    await page.type('#resetCurrent', 'Correct1#horse');
+    await page.type('#resetConfirm', 'Correct1#horse');
     await page.click('#resetBtn');
     await wait(700);
     const backToSetup = await page.evaluate(() => !document.querySelector('#setupView').classList.contains('ucm-hidden'));
@@ -3058,8 +3093,8 @@ function mockFactoryJs() {
     // already up — no keyboard step to pass).
     await page.click('#setupPassword', { clickCount: 3 });
     await page.click('#setupConfirm', { clickCount: 3 });
-    await page.type('#setupPassword', 'correct-horse');
-    await page.type('#setupConfirm', 'correct-horse');
+    await page.type('#setupPassword', 'Correct1#horse');
+    await page.type('#setupConfirm', 'Correct1#horse');
     await page.click('#setupBtn');
     await wait(800);
     // round 13: after reset + new password, the default view is the DASHBOARD
@@ -9246,7 +9281,7 @@ function mockFactoryJs() {
     // unlock again so the regular step-6 lock flow starts from the console
     // (the click lands under any still-alive toast stack only if the toasts
     // were interactive — they are not: pointer-events:none, the 48f fix)
-    await page.type('#loginPassword', 'correct-horse');
+    await page.type('#loginPassword', 'Correct1#horse');
     await page.click('#loginBtn');
     await wait(900);
 
