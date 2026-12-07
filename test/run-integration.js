@@ -1627,23 +1627,20 @@ function ok(name, cond, extra = '') {
             && launcherSrc.includes('grep -qa hypervisor /proc/cpuinfo')
             && launcherSrc.includes('--use-angle=swiftshader')
             && launcherSrc.includes('--disable-gpu'), '');
-        // the tier discriminator (round QEMU-FALLBACK v5, measured on the
-        // device): a virtualised guest WITH a render node (virtio-vga-gl/virgl
-        // — real accelerated GL) keeps the hardware path and only disables the
-        // zero-copy dmabuf import; a virtualised guest WITHOUT one gets
-        // --disable-gpu (the renderer's software compositing) — measured: the
-        // ANGLE+SwiftShader alternative still had the Wayland client killed by
-        // the compositor ("Connection reset by peer" + Mir "error in client
-        // communication"), while plain --disable-gpu starts cleanly.
-        // v6 (measured on the device): under virtualisation the GPU-process
-        // Wayland connection is killed by Mir/frame for BOTH the hardware GL
-        // path (even with zero-copy disabled) and ANGLE/SwiftShader, while
-        // plain --disable-gpu starts — so the virtualised tier is
-        // unconditionally --disable-gpu (no render-node split, no ZeroCopy).
+        // round QEMU-FALLBACK v6 (measured on the device): under virtualisation
+        // Mir/frame kills the GPU-process Wayland connection for EVERY GL flag
+        // combination (hardware path even with zero-copy off, and
+        // ANGLE/SwiftShader alike — "Connection reset by peer" + Mir "error in
+        // client communication"); only plain --disable-gpu starts. So the
+        // cpuinfo hypervisor detection must lead UNCONDITIONALLY to
+        // EXTRA_ARGS="--disable-gpu" — a plain assignment (overwriting any
+        // software-rasteriser tier above it), never an append. The pin is
+        // behaviour-based: it does not care how the shell is structured, only
+        // that the hypervisor block yields exactly that assignment.
         ok('the virtualised tier is unconditionally --disable-gpu (measured: Mir kills the GPU-process connection)',
-            /if \[ "\$VIRT" = "yes" \]; then[\s\S]*?EXTRA_ARGS="--disable-gpu"/.test(launcherSrc)
+            /if grep -qa hypervisor \/proc\/cpuinfo[^\n]*; then\s*\n\s*EXTRA_ARGS="--disable-gpu"/.test(launcherSrc)
             && !launcherSrc.includes('--disable-features=ZeroCopy')
-            && !/VIRT="yes"[\s\S]*?RENDER_NODE/.test(launcherSrc), '');
+            && !launcherSrc.includes('RENDER_NODE'), '');
         ok('the qemu fallback does NOT catch bare metal or lxc (GPU path preserved)',
             !/hypervisor[^\n]*\|\|[^\n]*\blxc\b/.test(launcherSrc)
             && !/product_name[^\n]*\blxc\b/i.test(launcherSrc), '');
