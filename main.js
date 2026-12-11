@@ -1212,7 +1212,7 @@ function clearNetSeedBoilerplate() {
  * Device model (merged per name):
  *   { name, type: 'ethernet'|'wired'|'wifi'|'bridge'|'bond'|'vlan'|'tunnel'|
  *             'vrf'|'dummy'|'veth'|'other',
- *     connected,             // operstate/flags
+ *     connected,             // the LOWER_UP flag (carrier / link operational)
  *     addresses: [{ family, cidr }],  // live (all families, scope!=link)
  *     members,               // live bridge members (the master field; [] otherwise)
  *     gateway,               // live default-route via (string|null)
@@ -1357,7 +1357,20 @@ async function listNetDevices() {
         if (l.master) continue; // enslaved (bridge/bond/vrf member) — a member, not a card
         const kind = l.kind || null;
         const type = wifi.has(l.ifname) ? 'wifi' : netLinkType(kind, l.linkType);
-        const up = (l.flags || []).includes('UP') || (l.flags || []).includes('LOWER_UP');
+        // "connected" = the LINK is operational, i.e. the kernel's LOWER_UP
+        // flag (carrier present). NOT the UP flag: UP is only the
+        // ADMINISTRATIVE state (`ip link set up`) — an interface that is
+        // admin-up but has no carrier (cable unplugged -> NO-CARRIER, or a
+        // Wi-Fi radio not yet associated) still carries UP, so `UP || LOWER_UP`
+        // reported such a device as "Connected". LOWER_UP is the
+        // link-layer-operational bit and is correct for BOTH cases: an
+        // ethernet cable that is plugged + negotiated, and a Wi-Fi interface
+        // associated/authenticated to an AP (verified against `ip link` flag
+        // semantics + the ucm-mini: enp2s0 unplugged = <NO-CARRIER,...,UP>
+        // operstate DOWN -> not connected; wlp3s0 associated = <...,UP,LOWER_UP>
+        // operstate UP -> connected). The IP / addresses are shown separately
+        // in the card rows, so the pill is purely the link state.
+        const connected = (l.flags || []).includes('LOWER_UP');
         const addresses = [];
         const a = (addrs.find((x) => x.ifname === l.ifname) || {});
         for (const ai of (a.addr_info || [])) {
@@ -1369,7 +1382,7 @@ async function listNetDevices() {
         const gw = routes.find((r) => r.dev === l.ifname);
         const liveDns = dnsBy[l.ifname];
         devices.push({
-            name: l.ifname, type, connected: !!up, addresses,
+            name: l.ifname, type, connected, addresses,
             members: type === 'bridge' ? (membersByMaster[l.ifname] || []) : [],
             mac: (typeof l.address === 'string' && l.address) ? l.address.toLowerCase() : null,
             gateway: (gw && gw.gateway) || null,

@@ -1295,6 +1295,10 @@ function ok(name, cond, extra = '') {
             { ifname: 'lo', index: 1, flags: ['UP', 'LOOPBACK'], linkType: 'ether' },
             { ifname: 'eth0', index: 2, flags: ['UP', 'LOWER_UP'], linkType: 'ether' },
             { ifname: 'enp3s0', index: 3, flags: ['UP', 'LOWER_UP'], linkType: 'ether' },
+            // the ucm-mini bug case: an ethernet that is administratively UP
+            // but has NO carrier (cable unplugged -> NO-CARRIER, no LOWER_UP).
+            // `UP || LOWER_UP` called this "Connected"; it must NOT.
+            { ifname: 'enp2s0', index: 6, flags: ['BROADCAST', 'MULTICAST', 'UP'], linkType: 'ether' },
             { ifname: 'br0', index: 4, kind: 'bridge', flags: [], linkType: 'ether' },
             { ifname: 'enp5s0', index: 5, flags: ['UP', 'LOWER_UP'], linkType: 'ether', master: 'br0' },
         ]);
@@ -1343,8 +1347,16 @@ function ok(name, cond, extra = '') {
             d0('enp3s0') && JSON.stringify(d0('enp3s0').dns) === JSON.stringify(['10.0.2.3', 'fd00::1'])
             && !d0('enp3s0').dns.includes('n/a'),
             d0('enp3s0') && JSON.stringify(d0('enp3s0').dns));
-        ok('the kind=bridge link is typed bridge + not connected (no UP flag)',
+        ok('the kind=bridge link is typed bridge + not connected (no LOWER_UP flag)',
             d0('br0') && d0('br0').type === 'bridge' && d0('br0').connected === false);
+        // the connected pill must reflect the LINK state (LOWER_UP / carrier),
+        // NOT the administrative UP flag: an admin-up ethernet with no carrier
+        // (cable unplugged) is NOT connected. This is the ucm-mini regression.
+        ok('an admin-up ethernet with NO carrier (NO-CARRIER, no LOWER_UP) is NOT connected',
+            d0('enp2s0') && d0('enp2s0').connected === false,
+            d0('enp2s0') && String(d0('enp2s0').connected));
+        ok('an ethernet WITH carrier (LOWER_UP) IS connected',
+            d0('eth0') && d0('eth0').connected === true);
         ok('an enslaved device (master: br0) is NOT a card (it is a bridge member)',
             !d0('enp5s0'), dev0.map((d) => d.name).join(','));
         ok('the bridge card carries its LIVE members from the master field',
