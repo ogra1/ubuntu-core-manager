@@ -906,6 +906,7 @@ function mockFactoryJs() {
                 let __netPuts = 0;
                 let __netSeq = 0;
                 let __clearSeeds = 0; // round 56: 00-snapd-config.yaml clear calls
+                let __deviceCalls = 0; // round NET-POLL: counts core.network.devices() reads (the live-refresh poll)
                 // name-glob matcher (fnmatch parity for the name property —
                 // the mock seed patterns are simple; main.js netGlobMatch is
                 // the full implementation, integration-locked).
@@ -1053,7 +1054,7 @@ function mockFactoryJs() {
                         __fw: () => __fw,
                     };
                 })(),
-                async devices() { return __netMerge(); },
+                async devices() { __deviceCalls += 1; return __netMerge(); },
                 async applyDevice(cfg) { return __netApply(cfg); },
                 // round 56: the renderer deletes the 00-snapd-config.yaml
                 // boilerplate ONLY after a successful apply (main.js clears
@@ -1067,6 +1068,8 @@ function mockFactoryJs() {
                 __setResolvLines(a) { __resolvLines = (a || []).slice(); },
                 __netputs: () => __netPuts,
                 __clearseeds: () => __clearSeeds,
+                __devicecalls: () => __deviceCalls,
+                __resetdevicecalls() { __deviceCalls = 0; },
                 };
             })(),
             // round 49f: timesync / NTP — the real app talks to the
@@ -4384,6 +4387,29 @@ function mockFactoryJs() {
     const gNi6 = await netCardOf('eth0');
     if (gNi6 && netRow(gNi6, 'DNS') !== '192.168.1.1')
         console.log('PAGE ERROR: (i) restore: eth0 must keep its per-link resolver (got ' + JSON.stringify(netRow(gNi6, 'DNS')) + ') (round 57)');
+
+    // (j) round NET-POLL — the Network page LIVE-REFRESHES. The device cards
+    //     show live kernel state, so a change (cable unplug, Wi-Fi connect,
+    //     DHCP renewal) must appear WITHOUT a page switch. The poll runs on a
+    //     10 s cadence while the network view is visible AND authenticated, and
+    //     is SKIPPED while a device's edit form is open (so a re-render cannot
+    //     wipe the form mid-typing). Proven behaviorally via the mock's
+    //     devices() call counter: on the network view the counter advances over
+    //     one poll window; with an edit form open it does NOT.
+    await page.evaluate(() => window.__mockCore.network.__resetdevicecalls());
+    await wait(11000); // > one 10 s poll tick
+    const gNp1 = await page.evaluate(() => window.__mockCore.network.__devicecalls());
+    if (!(gNp1 >= 1)) console.log('PAGE ERROR: the Network page did not live-refresh — devices() was not re-read over one poll window (calls=' + gNp1 + ') (round NET-POLL)');
+    // open the eth0 edit form -> the poll must SKIP (state.netEditing set)
+    await page.click('[data-netcard="eth0"] .ucm-netcard__head button');
+    await wait(250);
+    await page.evaluate(() => window.__mockCore.network.__resetdevicecalls());
+    await wait(11000); // > one poll window, WITH the edit form open
+    const gNp2 = await page.evaluate(() => window.__mockCore.network.__devicecalls());
+    if (gNp2 !== 0) console.log('PAGE ERROR: the Network page refreshed WHILE an edit form was open (devices() re-read ' + gNp2 + 'x) — the edit-guard must pause the refresh (round NET-POLL)');
+    // close the edit (ESC) so the following sections start clean
+    await page.keyboard.press('Escape');
+    await wait(250);
 
     // ---- 4. snaps view (search works WITHOUT a store login) ----
     await page.click('.ucm-side a[data-view="snaps"]');

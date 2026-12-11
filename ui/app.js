@@ -272,6 +272,7 @@ function enterApp() {
     startDashPoll();
     startCpuPoll();
     startNetPoll();
+    startNetDevicePoll();
     // SYSTEM snaps = model-assertion-declared (top-level `base` +
     // gadget/kernel/snapd/os entries), NOT the /v2/snaps type field
     // (round 46b, user-corrected). Dashboard's sys:info already fetched
@@ -289,6 +290,7 @@ function exitApp() {
     stopDashPoll();
     stopCpuPoll();
     stopNetPoll();
+    stopNetDevicePoll();
     $('#setupPassword').value = '';
     $('#setupConfirm').value = '';
     $('#loginPassword').value = '';
@@ -968,6 +970,23 @@ function startNetPoll() {
 }
 function stopNetPoll() {
     if (state.netPoll) { clearInterval(state.netPoll); state.netPoll = null; }
+}
+/* Network-page live refresh. The device cards show LIVE kernel state (addresses,
+ * carrier/operstate, gateway, DNS), so a cable unplug / Wi-Fi connect / DHCP
+ * renewal must show without a page switch. 10 s cadence: network state settles
+ * on the order of seconds, and a low-end single-core kiosk should not be kept
+ * busy by frequent ip/iw/resolvectl subprocess reads. SKIPPED while a device's
+ * edit form is open (state.netEditing) — renderNetDevices() rebuilds the cards
+ * and would wipe the form mid-typing; polling resumes the moment Apply/Cancel
+ * closes the edit. Same start/stop wiring as the dashboard polls. */
+function startNetDevicePoll() {
+    stopNetDevicePoll();
+    state.netDevicePoll = setInterval(() => {
+        if (state.view === 'network' && state.authenticated && !state.netEditing) loadNetDevices();
+    }, 10000);
+}
+function stopNetDevicePoll() {
+    if (state.netDevicePoll) { clearInterval(state.netDevicePoll); state.netDevicePoll = null; }
 }
 async function sampleNet() {
     try {
