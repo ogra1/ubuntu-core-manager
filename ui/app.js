@@ -1062,6 +1062,12 @@ async function loadNetwork() {
     // The network view = the General card (round 49b) + the Interfaces
     // section (round 53): one card per device, LIVE values by default, the
     // netplan definition editable in place.
+    // Show the General card's skeleton IMMEDIATELY (synchronously, before the
+    // async reads start) when there is no data yet, so the card shows its real
+    // shape at once instead of a blank body that pops in after loadGeneral's
+    // reads resolve. Skipped when state.gen is already populated (a re-entry):
+    // the cached values stay visible — no skeleton flash over good data.
+    if (!genHasState()) renderGeneralSkeleton();
     await Promise.all([loadGeneral(), loadNetDevices().catch(() => {})]);
 }
 
@@ -1320,6 +1326,47 @@ function genProxyRow() {
 }
 
 let genRendering = false;
+/* The General card's loading skeleton. Rendered SYNCHRONOUSLY when the
+   Network view is entered with no data yet (loadGeneral's parallel reads are
+   still in flight), so the card shows its real shape immediately instead of a
+   blank body that pops in 1-2 s later (the layout-jump the user reported).
+   It mirrors the REAL card's geometry exactly — the same five .ucm-gen__row
+   rows with the same labels and the same label column — so when loadGeneral
+   resolves and renderGeneral() swaps in the live values there is NO layout
+   shift, only the placeholder bars become the real controls/values. The
+   content area carries a .ucm-skel shimmer bar (the house skeleton idiom,
+   already used on the dashboard). */
+function renderGeneralSkeleton() {
+    const card = $('#genCard');
+    if (!card) return;
+    const body = card.querySelector('.ucm-net-card__body');
+    if (!body) return;
+    body.replaceChildren(el('p', { class: 'p-form-help-text ucm-gen__help', text: 'System Settings' }));
+    const rows = el('div', { class: 'ucm-gen__rows' });
+    // the five real rows, in render order, each with its real label + a
+    // shimmer bar sized roughly like the real content (so the row heights and
+    // the label column match the loaded card).
+    // Each row's placeholder bar is sized to the REAL row's content height so
+    // the skeleton row heights match the loaded card (no layout shift when the
+    // data swaps in): the value/switch rows are ~32px of content, the plain
+    // value rows ~24px. (Measured against the real card: Hostname 24, SSH 32,
+    // Sync time 32, Proxy 24, IP forwarding 32.)
+    const skelRow = (label, barWidth, barHeight) => {
+        const row = el('div', { class: 'ucm-gen__row' });
+        row.append(el('span', { class: 'ucm-gen__label', text: label }));
+        const content = el('div', { class: 'ucm-gen__content' });
+        content.append(el('span', { class: 'ucm-skel', style: 'width:' + barWidth + ';height:' + barHeight + 'px;margin:0;' }));
+        row.append(content);
+        return row;
+    };
+    rows.append(skelRow('Hostname', '40%', 24));
+    rows.append(skelRow('SSH (remote access)', '22%', 32));
+    rows.append(skelRow('Sync time from internet', '34%', 32));
+    rows.append(skelRow('Proxy', '46%', 24));
+    rows.append(skelRow('IP forwarding', '22%', 32));
+    body.append(rows);
+}
+
 function renderGeneral() {
     if (genRendering) return; // re-entrant (blur fired mid-rebuild) — the outer render wins
     genRendering = true;

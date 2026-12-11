@@ -245,6 +245,11 @@ function mockFactoryJs() {
     return `
     window.__mockCore = (function () {
         const __store = {};
+        // round GEN-SKEL: hold the General card's whole-doc confGet open for N ms
+        // so the loading skeleton is observable before loadGeneral resolves (the
+        // harness arms it via snaps.__genhold, then releases). Mock-IIFE scope so
+        // the snaps namespace's confGet can read it.
+        let __genHoldMs = 0;
         // round KM: the bundled keyboard layouts — the same 98-entry
         // {id,label} list main.js ships (build/data/keymaps.json, the
         // ! layout section of xkb-data 2.46 base.lst). Only a few entries
@@ -777,11 +782,19 @@ function mockFactoryJs() {
                     if (SNAPS.some((x) => x.name === n)) return;
                     SNAPS = SNAPS.concat([{ name: n, version: '3.3.0', revision: 5533, channel: 'stable', 'tracking-channel': 'latest/stable', status: 'active', type: 'app', confinement: 'strict' }]);
                 },
+                // round GEN-SKEL: arm/release the General-card confGet hold so
+                // the harness can observe the loading skeleton mid-load.
+                __genhold(ms) { __genHoldMs = ms; },
+                __genheld: () => __genHoldMs,
                 // Round 48g: confGet (the bridge surface) reads __store — the
                 // app's LIVE doc, seeded from CONF and mutated by confSet — so
                 // the rendered tree always matches what the app sent.
                 async confGet(n, key) {
                     if (!__store[n]) __store[n] = JSON.parse(JSON.stringify(CONF[n] || {}));
+                    // round GEN-SKEL: a held whole-doc read (the General card's
+                    // loadGeneral call) keeps the skeleton visible; keyed reads
+                    // (the inline editors) are never held.
+                    if (!key && __genHoldMs > 0) { const d = __genHoldMs; __genHoldMs = 0; await new Promise((r) => setTimeout(r, d)); }
                     let node = __store[n];
                     if (key) {
                         for (const p of key.split('.')) {
@@ -3108,6 +3121,42 @@ function mockFactoryJs() {
     const noticeGone = await page.evaluate(() => !document.querySelector('#snapsStoreNotice'));
     if (!noticeGone) console.log('PAGE ERROR: snaps store notice card still present');
 
+    // ---- 3a. round GEN-SKEL — the General card shows its skeleton IMMEDIATELY
+    //      (before loadGeneral's parallel reads resolve), then fills with data.
+    //      This is the FIRST network-view entry, so state.gen is unset and the
+    //      skeleton path is taken. The mock's whole-doc confGet is held open so
+    //      the skeleton is observable; after release the real rows replace it.
+    await page.evaluate(() => window.__mockCore.snaps.__genhold(900));
+    await page.click('.ucm-side a[data-view="network"]');
+    await wait(200); // inside the 900ms hold: the skeleton must be up
+    const gSkel = await page.evaluate(() => {
+      const card = document.querySelector('#genCard');
+      if (!card) return { card: false };
+      const rows = Array.from(card.querySelectorAll('.ucm-gen__row'));
+      const skels = card.querySelectorAll('.ucm-skel');
+      const labels = rows.map((r) => (r.querySelector('.ucm-gen__label') || {}).textContent || null);
+      // the skeleton has NO real editable values / switches yet
+      const realVals = card.querySelectorAll('.ucm-gen__val');
+      const realSwitches = card.querySelectorAll('.p-switch__input');
+      return {
+        card: true,
+        rowCount: rows.length,
+        labels,
+        skelCount: skels.length,
+        help: (card.querySelector('.ucm-gen__help') || {}).textContent || null,
+        realVals: realVals.length,
+        realSwitches: realSwitches.length,
+      };
+    });
+    if (!gSkel.card) console.log('PAGE ERROR: (GEN-SKEL) no General card during the held load');
+    else {
+      if (gSkel.help !== 'System Settings') console.log('PAGE ERROR: (GEN-SKEL) the skeleton help is not "System Settings" (got ' + JSON.stringify(gSkel.help) + ')');
+      if (gSkel.rowCount !== 5) console.log('PAGE ERROR: (GEN-SKEL) the skeleton must show the 5 real rows (got ' + gSkel.rowCount + ')');
+      if (JSON.stringify(gSkel.labels) !== JSON.stringify(['Hostname', 'SSH (remote access)', 'Sync time from internet', 'Proxy', 'IP forwarding']))
+        console.log('PAGE ERROR: (GEN-SKEL) the skeleton labels must match the real card rows (got ' + JSON.stringify(gSkel.labels) + ')');
+      if (gSkel.skelCount !== 5) console.log('PAGE ERROR: (GEN-SKEL) each skeleton row needs a shimmer bar (got ' + gSkel.skelCount + ')');
+      if (gSkel.realVals !== 0 || gSkel.realSwitches !== 0) console.log('PAGE ERROR: (GEN-SKEL) the skeleton must NOT show real values/switches yet (vals=' + gSkel.realVals + ' switches=' + gSkel.realSwitches + ')');
+    }
     // ---- 3. network view — the General card (round 49b) ----
     // The page is ONE full-width card grouped by use case; the old skeleton
     // netplan form is gone. Values read/write the live CORE conf through the

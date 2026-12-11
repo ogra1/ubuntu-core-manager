@@ -868,6 +868,12 @@ html, body {
     margin: .4rem 0;
 }
 @keyframes ucm-shimmer { 0% {background-position: 100% 0;} 100% {background-position: -100% 0;} }
+/* dark theme: the light shimmer would glare on the #262626 card — use the
+   elevated-surface greys so the skeleton reads as a calm placeholder. */
+.is-dark .ucm-skel {
+    background: linear-gradient(90deg, #2a2a2a 25%, #333 37%, #2a2a2a 63%);
+    background-size: 400% 100%;
+}
 
 /* utility */
 .ucm-mono { font-family: "Ubuntu Mono variable", monospace; }
