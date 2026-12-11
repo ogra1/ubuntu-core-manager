@@ -1033,6 +1033,102 @@ async function getNetplan() {
 }
 
 /* ------------------------------------------------------------------ *
+ * 7a+. NETPLAN WRITE via the netplan D-Bus API (io.netplan.Netplan)
+ *
+ * WHY NOT the snapd conf API (system.network.netplan): snapd's conf SET runs
+ * validateMapKeys over the WHOLE document (snapd overlord/configstate/config/
+ * transaction.go + helpers.go), which requires every map key to match
+ * ^(?:[a-z0-9]+-?)*[a-z](?:-?[a-z0-9])*$ — lowercase alphanumerics + dashes.
+ * A netplan access-points key IS the SSID, and real SSIDs carry dots/uppercase/
+ * spaces (e.g. "grawert.net-s"), so the conf PUT is rejected with
+ * 'invalid JSON field name ...'. For core snaps that is a HARD error (no
+ * warning, no bypass). netplan itself accepts any SSID (a hand-written
+ * netplan.yaml works), so the fix is to bypass snapd's conf validation and
+ * drive netplan DIRECTLY over its D-Bus API — the same interface the
+ * network-setup-control plug grants and snapd itself uses internally.
+ *
+ * THE LIFECYCLE (source-verified snapd configcore/netplan.go, which does
+ * exactly Set -> Try -> Apply):
+ *   Config()                 -> a snapshot object path (copies live /etc/netplan)
+ *   Set(path,"network=null",origin)      clean slate (snapd's "always starts
+ *                                          with a clean config")
+ *   Set(path,"network=<json>",origin)    stage the full document (the D-Bus Set
+ *                                          takes a netplan-set DELTA "key=value"
+ *                                          where value is JSON — snapd builds it
+ *                                          the same way; see canonical/netplan
+ *                                          PR #210, single-line string only)
+ *   Try(path, TIMEOUT_SEC)    apply it with an auto-revert window
+ *   Apply(path)               commit (keep) — we auto-confirm (option a): the
+ *                              window only reverts if the APPLY itself fails
+ *   Cancel(path)              on ANY failure: revert / discard the snapshot
+ * The origin hint names the file netplan-dbus writes: "50-ucm" ->
+ * /etc/netplan/50-ucm.yaml (one file, one source of truth, managed by
+ * netplan-dbus). The READ path (getNetplan) is unchanged: snapd's conf GET
+ * reads the live merged /etc/netplan state, so it sees 50-ucm.yaml too.
+ *
+ * The transport is injectable (the __setNetplanTransport seam, the timesync
+ * idiom) so the integration test drives the whole lifecycle against a fake
+ * bus — no real D-Bus, no real network, no root.
+ * ------------------------------------------------------------------ */
+const NETPLAN_DBUS_DEST = 'io.netplan.Netplan';
+const NETPLAN_DBUS_PATH = '/io/netplan/Netplan';
+const NETPLAN_DBUS_IFACE = 'io.netplan.Netplan';
+const NETPLAN_DBUS_CONFIG_IFACE = 'io.netplan.Netplan.Config';
+const NETPLAN_ORIGIN_HINT = '50-ucm';          // -> /etc/netplan/50-ucm.yaml
+const NETPLAN_TRY_TIMEOUT_SEC = 25;            // auto-revert window (user: 20-30s)
+
+let __netplanTransport = null;
+function __setNetplanTransport(fn) { __netplanTransport = fn; }
+/* One D-Bus method call. spec = { destination, path, interface, member,
+   signature, body }. Returns the reply body array (dbus-next). The seam lets
+   the integration test substitute a recorder. */
+function netplanTransport(spec) {
+    if (__netplanTransport) return __netplanTransport(spec);
+    const { systemBus, Message, MessageType } = require('dbus-next');
+    const bus = systemBus();
+    const msg = new Message(Object.assign({}, spec, { type: MessageType.METHOD_CALL }));
+    return bus.call(msg).then((r) => (r && r.body) || []);
+}
+/* Unwrap a D-Bus boolean reply (dbus-next may wrap it in a Variant). */
+function dbusBool(body) {
+    const v = (body && body.length) ? body[0] : body;
+    const u = (v && typeof v === 'object' && 'value' in v && 'signature' in v) ? v.value : v;
+    return u === true || u === 1;
+}
+
+/* Drive the full netplan D-Bus lifecycle for ONE already-built full document
+   ({ network: {...} }). Returns on success; on ANY failure it Cancels the
+   snapshot (revert) and throws. Pure orchestration over netplanTransport, so
+   it is unit-testable with an injected recorder. */
+async function netplanApplyDoc(doc) {
+    // 1. snapshot the live config -> a config object path
+    const snap = await netplanTransport({ destination: NETPLAN_DBUS_DEST, path: NETPLAN_DBUS_PATH,
+        interface: NETPLAN_DBUS_IFACE, member: 'Config', signature: '', body: [] });
+    const cfgPath = (snap && snap[0] && typeof snap[0] === 'object' && 'value' in snap[0])
+        ? snap[0].value : snap[0];
+    if (typeof cfgPath !== 'string' || !cfgPath) throw new Error('netplan: could not take a config snapshot');
+    const call = (member, signature, body) => netplanTransport({ destination: NETPLAN_DBUS_DEST,
+        path: cfgPath, interface: NETPLAN_DBUS_CONFIG_IFACE, member, signature, body });
+    try {
+        // 2. clean slate, then stage the full document (snapd's two-Set idiom)
+        if (!dbusBool(await call('Set', 'ss', ['network=null', NETPLAN_ORIGIN_HINT])))
+            throw new Error('netplan: could not clear the staged configuration');
+        if (!dbusBool(await call('Set', 'ss', ['network=' + JSON.stringify(doc.network || doc), NETPLAN_ORIGIN_HINT])))
+            throw new Error('netplan: could not stage the new configuration');
+        // 3. apply with an auto-revert window, then commit (auto-confirm)
+        if (!dbusBool(await call('Try', 'u', [NETPLAN_TRY_TIMEOUT_SEC])))
+            throw new Error('netplan: the configuration could not be tried');
+        if (!dbusBool(await call('Apply', '', [])))
+            throw new Error('netplan: the configuration could not be applied');
+    } catch (e) {
+        // revert / discard the snapshot so a partial failure never leaves the
+        // box half-configured (Cancel both rejects a running Try and discards).
+        try { await call('Cancel', '', []); } catch { /* best effort */ }
+        throw e;
+    }
+}
+
+/* ------------------------------------------------------------------ *
  * 7a. Network SEED boilerplate (the network-setup-control snap interface)
  *
  * Ubuntu Core ships a netplan seed so an unconfigured box has connectivity at
@@ -1109,7 +1205,7 @@ function clearNetSeedBoilerplate() {
  * /run/systemd/resolve/resolv.conf rk — the GLOBAL nameserver list.
  * Per device the app therefore reads: (1) the per-link list from
  * resolvectl when it works, else (2) the global resolv.conf list
- * (readResolvConfNameservers) — and a netplan `dns.nameservers` entry
+ * (readResolvConfNameservers) — and a netplan `nameservers` entry
  * for the device ALWAYS wins (netplan binds DNS to the device; the
  * resolv.conf list is system-wide) — mergeNetplanDevices pass 3.
  *
@@ -1136,7 +1232,7 @@ function clearNetSeedBoilerplate() {
  *
  * Applying: netApplyDevice(cfg) builds the device's netplan entry
  * (ethernets|wifis|bridges, v2 canonical fields: dhcp4/addresses/
- * gateway4/dns.nameservers; wifis + access-points; bridges + interfaces)
+ * gateway4/nameservers; wifis + access-points; bridges + interfaces)
  * and PUTs the FULL document through the existing core conf bridge.
  * ------------------------------------------------------------------ */
 const RE_NET_NAME = /^[A-Za-z][A-Za-z0-9._:-]{0,15}$/;
@@ -1171,7 +1267,7 @@ const LIVE_TOOLS = {
    The nameservice abstraction grants /run/systemd/resolve/resolv.conf
    rk, and the file lists every uplink nameserver. It is SYSTEM-WIDE
    (no per-link data), so it is a fallback: the per-link resolvectl list
-   wins when it works, and a netplan dns.nameservers entry for the
+   wins when it works, and a netplan nameservers entry for the
    device wins over both (netplan binds DNS to the device).
    Pure + total: missing/unreadable file -> [] (never throws). */
 let __resolvConfPath = null;
@@ -1215,8 +1311,18 @@ async function listNetDevices() {
     const routes = (routeR.ok && routeR.stdout) ? (JSON.parse(routeR.stdout) || []) : [];
     const wifi = new Set();
     if (iwR.ok && iwR.stdout) {
-        // "Device wlan0 [stacked]"
-        for (const m of iwR.stdout.matchAll(/^Device\s+(\S+)/gm)) wifi.add(m[1]);
+        // Which interfaces are Wi-Fi. `iw dev` has TWO output shapes across
+        // versions, and the interface name line differs between them:
+        //   old iw:   "Device wlan0"            (top-level, no indent)
+        //   new iw:   "phy#0\n\tInterface wlp3s0"  (indented under the phy)
+        // The old regex only matched the "Device" spelling, so on a current iw
+        // (which prints "Interface") the set stayed empty and every wireless
+        // card fell through to the bare-NIC 'ethernet' default — showing as
+        // "Ethernet" in the UI (real-hardware bug, ucm-mini wlp3s0). Match BOTH
+        // spellings at any indent. The name is the first non-flag token; the
+        // indented detail lines (ifindex/wdev/addr/type/txpower) never start
+        // with Device/Interface, so they cannot false-positive.
+        for (const m of iwR.stdout.matchAll(/^\s*(?:Device|Interface)\s+(\S+)/gm)) wifi.add(m[1]);
     }
     // resolvectl status (text):  "Link 28 (eth0)" ... "       DNS Servers: a b c"
     const dnsBy = {};
@@ -1385,7 +1491,11 @@ function mergeNetplanDevices(devices, doc) {
     // already mirrors it — resolved applies per-link from netplan).
     for (const d of devices) {
         if (!d.netplan) continue;
-        const ns = d.netplan.dns && d.netplan.dns.nameservers && d.netplan.dns.nameservers.addresses;
+        // canonical netplan key is `nameservers` (not `dns.nameservers`) —
+        // see buildNetDeviceDef. Tolerate the legacy nested `dns.nameservers`
+        // shape too, so a doc written by an older build still reads back.
+        const nsm = d.netplan.nameservers || (d.netplan.dns && d.netplan.dns.nameservers);
+        const ns = nsm && nsm.addresses;
         if (Array.isArray(ns) && ns.length) d.dns = ns.map((x) => String(x)).filter(Boolean);
     }
     // type refinement: a netplan wifis entry wins over the kernel guess, and
@@ -1436,7 +1546,12 @@ function buildNetDeviceDef(cfg) {
             const d = (Array.isArray(cfg.dns) ? cfg.dns : [cfg.dns]).map((x) => String(x).trim()).filter(Boolean);
             if (!d.length) throw new Error('DNS servers list is empty');
             for (const x of d) if (!(RE_IPV4.test(x) || /^[0-9a-f:.]+$/i.test(x))) throw new Error('invalid DNS address: ' + x);
-            if (d.length) def.dns = { nameservers: { addresses: d } };
+            // CANONICAL netplan v2 DNS key: `nameservers` DIRECTLY under the
+            // interface (netplan-yaml.md: nameservers: { addresses, search }).
+            // NOT `dns.nameservers` — netplan rejects an unknown key 'dns'
+            // (verified against netplan 1.1.2 + the official schema), so the
+            // old nested form never applied on a real device.
+            if (d.length) def.nameservers = { addresses: d };
         }
     };
     if (cfg.type === 'bridge') {
@@ -1470,9 +1585,12 @@ function buildNetDeviceDef(cfg) {
 }
 
 /* Apply ONE device's netplan definition: read the current full doc, REPLACE
-   just this device's entry in its section (delete it from the others), write
-   the whole document back through the core conf bridge. snapd hands it to
-   netplan with Config.Try + 30s rollback + store-reachability guard. */
+   just this device's entry in its section (delete it from the others), then
+   write the whole document through the netplan D-Bus API (7a+) — Config/Set/
+   Try/Apply with a 25s auto-revert window. NOT the snapd conf bridge: snapd's
+   conf SET validateMapKeys rejects SSID map keys carrying dots/uppercase/
+   spaces, which netplan itself accepts. Resolves null on success, throws
+   (after a Cancel/revert) on failure. */
 async function netApplyDevice(cfg) {
     const { section, def } = buildNetDeviceDef(cfg);
     // The netplan option is a JSON OBJECT, not a string (source-verified
@@ -1514,9 +1632,17 @@ async function netApplyDevice(cfg) {
     for (const sec of SECS) {
         if (yamlIsMap(doc.network[sec]) && Object.keys(doc.network[sec]).length === 0) delete doc.network[sec];
     }
-    // A plain object body — NOT setSnapConfig (that bridge scalar-encodes
-    // values and cannot carry a nested document) and NOT a YAML string.
-    return snapdRequest('PUT', '/v2/snaps/core/conf', { body: { 'system.network.netplan': doc }, auth: A() });
+    // WRITE via the netplan D-Bus API, NOT the snapd conf PUT: snapd's conf SET
+    // runs validateMapKeys over the whole document and rejects any map key that
+    // is not lowercase-alphanumeric-dash — and a netplan access-points key IS
+    // the SSID, which real networks carry dots/uppercase/spaces in ("grawert.net-
+    // s"). netplan itself accepts any SSID, so we drive netplan directly over
+    // io.netplan.Netplan (Config/Set/Try/Apply, see 7a+) — the interface the
+    // network-setup-control plug grants and snapd uses internally. This resolves
+    // on success (the apply is synchronous over D-Bus; there is no snapd change
+    // to poll) and throws after a Cancel/revert on failure.
+    await netplanApplyDoc(doc);
+    return null;
 }
 
 /* Read the live device list merged with the netplan definitions. */
@@ -3136,6 +3262,8 @@ const api = {
     listNetDevices, netLinkType, netGlobMatch, netDefMatches, __setNetLive,
     readResolvConfNameservers, __setResolvConfPath,
     clearNetSeedBoilerplate, __setNetSeedPath, netSeedBoilerplatePath,
+    // netplan D-Bus write path (7a+): the lifecycle + its transport seam
+    netplanApplyDoc, __setNetplanTransport, NETPLAN_ORIGIN_HINT, NETPLAN_TRY_TIMEOUT_SEC,
 
     installSnap, snapAction, snapComponent,
     setSnapConfig,

@@ -308,31 +308,61 @@ function ok(name, cond, extra = '') {
 
 
 
-    console.log('\n[6] netplan write path (core.system.network.netplan) — the round-1 single-interface writer is gone (round 53)');
+    console.log('\n[6] netplan write path (netplan D-Bus io.netplan.Netplan) — the snapd conf PUT is gone');
     const deadGone = (() => { const src = require('fs').readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8'); return !src.includes('applyNetplanConfig') && !src.includes('buildNetplanIface'); })();
     ok('the dead round-1 netplan writer (buildNetplanIface/applyNetplanConfig) is removed', deadGone);
-    // the live write path is netApplyDevice (one device -> the netplan doc);
-    // its full coverage is [13.5]. Here: prove a static ethernet reaches the
-    // socket as canonical YAML. The payload is read from the RECORDED PUT
-    // (state.confSets) — no settle wait, so this section stays as fast as the
-    // round-1 one it replaced (the [7] mosquitto install races the [5]
-    // install's 300ms settle; added delay here would 400 it).
-    // round 54/55: the option is a JSON OBJECT (a YAML string would fail
-    // snapd's option decode) — the RECORDED PUT body must carry the doc as
-    // an object. Seed the default Core boilerplate (catch-alls only): an
-    // edit onto a pure seed REPLACES it completely (the round-54 case).
+    // The write path is netApplyDevice -> netplanApplyDoc, which drives the
+    // netplan D-Bus lifecycle (Config/Set/Try/Apply) over an INJECTED transport
+    // (the __setNetplanTransport seam) — no real D-Bus, no real network, no
+    // snapd conf PUT. The recorder captures every method call so we can assert
+    // the exact lifecycle + the staged document. Seed the default Core
+    // boilerplate (catch-alls only): an edit onto a pure seed REPLACES it.
+    // A fake bus: Config() returns a snapshot path; Set/Try/Apply/Cancel return
+    // true; every call is recorded.
+    const npCalls = [];
+    let npSnapshot = '/io/netplan/Netplan/config/42';
+    m.__setNetplanTransport(async (spec) => {
+        npCalls.push({ path: spec.path, member: spec.member, signature: spec.signature, body: spec.body });
+        if (spec.member === 'Config') return [npSnapshot];
+        return [true]; // Set/Try/Apply/Cancel all succeed
+    });
+    const lastSetDoc = () => {
+        // the staged document is the SECOND Set ("network=null" is the first)
+        const sets = npCalls.filter((c) => c.member === 'Set');
+        const docSet = sets[sets.length - 1];
+        return docSet ? JSON.parse(docSet.body[0].replace(/^network=/, '')) : null;
+    };
     state.netplan = { network: { version: 2, ethernets: { 'all-en': { dhcp4: true, match: { name: 'en*' } }, 'all-eth': { dhcp4: true, match: { name: 'eth*' } } } } };
+    npCalls.length = 0;
     await m.netApplyDevice({ name: 'eth0', type: 'ethernet', mode: 'static', address: '192.168.1.50/24', gateway: '192.168.1.1', dns: ['1.1.1.1'] });
-    const written6 = state.confSets[state.confSets.length - 1];
-    ok('conf PUT went to core snap', written6 && written6.name === 'core', JSON.stringify(written6 && written6.name));
-    const sent6 = written6 && written6.data['system.network.netplan'];
-    ok('the netplan option value is a JSON OBJECT, not a string', sent6 && typeof sent6 === 'object' && !Array.isArray(sent6), String(typeof sent6));
+    // the lifecycle: Config (snapshot) -> Set null -> Set doc -> Try -> Apply
+    const members6 = npCalls.map((c) => c.member);
+    ok('the D-Bus lifecycle runs Config -> Set -> Set -> Try -> Apply in order',
+        JSON.stringify(members6) === JSON.stringify(['Config', 'Set', 'Set', 'Try', 'Apply']),
+        JSON.stringify(members6));
+    ok('the snapshot Config() targets the service object, the rest the config path',
+        npCalls[0].path === '/io/netplan/Netplan' && npCalls.slice(1).every((c) => c.path === '/io/netplan/Netplan/config/42'),
+        JSON.stringify(npCalls.map((c) => c.path)));
+    ok('the first Set clears the slate (network=null) and the second stages the doc',
+        npCalls[1].member === 'Set' && npCalls[1].body[0] === 'network=null'
+        && npCalls[2].member === 'Set' && /^network=/.test(npCalls[2].body[0]),
+        JSON.stringify(npCalls.slice(1, 3).map((c) => c.body[0])));
+    ok('both Sets carry the origin hint 50-ucm (-> /etc/netplan/50-ucm.yaml)',
+        npCalls[1].body[1] === '50-ucm' && npCalls[2].body[1] === '50-ucm',
+        JSON.stringify(npCalls.slice(1, 3).map((c) => c.body[1])));
+    ok('Try carries the 25s auto-revert timeout', npCalls[3].member === 'Try' && npCalls[3].body[0] === 25,
+        JSON.stringify(npCalls[3] && npCalls[3].body));
+    // the Set delta is "network=<inner>", so lastSetDoc() yields the NETWORK
+    // object itself (version + the device sections), not a {network:...} wrapper.
+    const sent6 = lastSetDoc();
     ok('an edit onto a pure seed REPLACES it completely (all-en + all-eth gone, doc = version + this device)',
-        sent6 && typeof sent6 === 'object' && sent6.network
-        && JSON.stringify(sent6.network.ethernets) === JSON.stringify({ eth0: { addresses: ['192.168.1.50/24'], gateway4: '192.168.1.1', dns: { nameservers: { addresses: ['1.1.1.1'] } } } })
-        && !('all-en' in (sent6.network.ethernets || {})),
-        JSON.stringify(sent6 && sent6.network));
-    ok('the replaced doc keeps version: 2', sent6 && sent6.network && sent6.network.version === 2, JSON.stringify(sent6 && sent6.network));
+        sent6 && JSON.stringify(sent6.ethernets) === JSON.stringify({ eth0: { addresses: ['192.168.1.50/24'], gateway4: '192.168.1.1', nameservers: { addresses: ['1.1.1.1'] } } })
+        && !('all-en' in (sent6.ethernets || {})),
+        JSON.stringify(sent6));
+    ok('DNS uses the CANONICAL netplan key `nameservers` (NOT the rejected `dns.nameservers`)',
+        sent6 && sent6.ethernets.eth0.nameservers && !sent6.ethernets.eth0.dns,
+        JSON.stringify(sent6 && sent6.ethernets.eth0));
+    ok('the replaced doc keeps version: 2', sent6 && sent6.version === 2, JSON.stringify(sent6));
     // round 55 — the seed catch-alls must ALSO be stripped when the doc
     // already carries a NAMED entry (they would silently DHCP-configure NICs
     // the user never touched). The named entry survives, the boilerplate goes.
@@ -341,16 +371,34 @@ function ok(name, cond, extra = '') {
         'all-eth': { dhcp4: true, match: { name: 'eth*' } },
         enp0s2: { addresses: ['10.0.2.15/24'], gateway4: '10.0.2.2' },
     } } };
+    npCalls.length = 0;
     await m.netApplyDevice({ name: 'enp0s2', type: 'ethernet', mode: 'static', address: '192.168.9.10/24', gateway: '192.168.9.1' });
-    const sentMix = state.confSets[state.confSets.length - 1].data['system.network.netplan'];
+    const sentMix = lastSetDoc();
     ok('a named + catch-all doc: the edit keeps the named entry and STRIPS the catch-all boilerplate',
-        sentMix && typeof sentMix === 'object' && sentMix.network
-        && JSON.stringify(sentMix.network.ethernets) === JSON.stringify({ enp0s2: { addresses: ['192.168.9.10/24'], gateway4: '192.168.9.1' } }),
-        JSON.stringify(sentMix && sentMix.network));
-    ok('the named + catch-all edit keeps version: 2', sentMix && sentMix.network && sentMix.network.version === 2, JSON.stringify(sentMix && sentMix.network));
+        sentMix && JSON.stringify(sentMix.ethernets) === JSON.stringify({ enp0s2: { addresses: ['192.168.9.10/24'], gateway4: '192.168.9.1' } }),
+        JSON.stringify(sentMix));
+    ok('the named + catch-all edit keeps version: 2', sentMix && sentMix.version === 2, JSON.stringify(sentMix));
+    // a D-Bus failure mid-lifecycle must Cancel (revert) and throw — a partial
+    // failure never leaves the box half-configured.
+    npCalls.length = 0;
+    m.__setNetplanTransport(async (spec) => {
+        npCalls.push({ member: spec.member, body: spec.body });
+        if (spec.member === 'Config') return ['/io/netplan/Netplan/config/7'];
+        if (spec.member === 'Apply') return [false]; // Apply fails
+        return [true];
+    });
+    let dbusErr = null;
+    try { await m.netApplyDevice({ name: 'eth0', type: 'ethernet', mode: 'dhcp' }); } catch (e) { dbusErr = e; }
+    ok('a failed Apply throws AND Cancels (revert) the snapshot',
+        !!dbusErr && npCalls.some((c) => c.member === 'Cancel'),
+        (dbusErr && dbusErr.message) + ' calls=' + JSON.stringify(npCalls.map((c) => c.member)));
+    // malformed input is rejected BEFORE any D-Bus call (buildNetDeviceDef)
+    npCalls.length = 0;
+    m.__setNetplanTransport(async (spec) => { npCalls.push({ member: spec.member }); return [spec.member === 'Config' ? '/io/netplan/Netplan/config/9' : true]; });
     let cidrErr = null;
     try { await m.netApplyDevice({ name: 'eth0', type: 'ethernet', mode: 'static', address: '999.1.1.1/24' }); } catch (e) { cidrErr = e; }
-    ok('reject malformed CIDR (999.x) before the socket', !!cidrErr && /prefix/.test(cidrErr.message), cidrErr && cidrErr.message);
+    ok('reject malformed CIDR (999.x) before any D-Bus call', !!cidrErr && /prefix/.test(cidrErr.message) && npCalls.length === 0, cidrErr && cidrErr.message);
+    m.__setNetplanTransport(null);
 
     console.log('\n[7] host diagnostics (read-only)');
     // install a brand-new snap: the write returns a change id; the stub settles
@@ -1371,24 +1419,24 @@ function ok(name, cond, extra = '') {
         ok('the catch-all id itself (en*) still creates no card', !mm('en*'), mm('en*') && mm('en*').name);
         // round 57: the netplan DNS overlay — netplan binds DNS to the
         // DEVICE (there are no system-wide DNS settings), so a
-        // configured dns.nameservers wins over the live fallback.
+        // configured nameservers wins over the live fallback.
         // NOTE: the `merged` call above mutates dev0 in place (merge sets
         // configured/netplan on the passed objects) - re-read the live list
         // so these asserts see the unmutated devices.
         const dev0f = await m.listNetDevices();
-        ok('a named netplan dns.nameservers entry replaces the live dns (device-bound DNS wins)',
+        ok('a named netplan nameservers entry replaces the live dns (device-bound DNS wins)',
             (function () {
                 const o = m.mergeNetplanDevices(
                     JSON.parse(JSON.stringify(dev0f)),
-                    { network: { version: 2, ethernets: { eth0: { dhcp4: true, dns: { nameservers: { addresses: ['9.9.9.9'] } } } } } });
+                    { network: { version: 2, ethernets: { eth0: { dhcp4: true, nameservers: { addresses: ['9.9.9.9'] } } } } });
                 const e = o.find((d) => d.name === 'eth0');
                 return e && JSON.stringify(e.dns) === JSON.stringify(['9.9.9.9']);
             })());
-        ok('a catch-all dns overlay wins over the live fallback for the covered device',
+        ok('a catch-all nameservers overlay wins over the live fallback for the covered device',
             (function () {
                 const o = m.mergeNetplanDevices(
                     JSON.parse(JSON.stringify(dev0f)),
-                    { network: { version: 2, ethernets: { 'en*': { dhcp4: true, match: { name: 'en*' }, dns: { nameservers: { addresses: ['1.1.1.1', '8.8.8.8'] } } } } } });
+                    { network: { version: 2, ethernets: { 'en*': { dhcp4: true, match: { name: 'en*' }, nameservers: { addresses: ['1.1.1.1', '8.8.8.8'] } } } } });
                 const e = o.find((d) => d.name === 'enp3s0');
                 return e && e.configured === true && JSON.stringify(e.dns) === JSON.stringify(['1.1.1.1', '8.8.8.8']);
             })());
@@ -1426,13 +1474,85 @@ function ok(name, cond, extra = '') {
             && !m.netDefMatches({ match: { driver: 'e1000' } }, 'enp0s2', 'aa:bb'),
             '');
 
+        // Wi-Fi detection (the real-hardware regression, ucm-mini wlp3s0).
+        // GROUND TRUTH from the device: `ip -j link` reports a wireless NIC as
+        // link_type "ether" with NO kind field (it never emits "ieee80211"), so
+        // the ip path CANNOT classify wifi — the ONLY signal is `iw dev`. And
+        // current iw prints the interface as an INDENTED "Interface wlp3s0"
+        // line under "phy#0", NOT the old top-level "Device wlan0". The old
+        // parse regex matched only "Device", so the wifi set stayed empty and
+        // wlp3s0 fell through to the bare-NIC 'ethernet' default -> "Ethernet"
+        // in the UI. These asserts use the device's REAL iw output (modern
+        // format) and lock the fix; a legacy "Device" case keeps the old
+        // spelling working.
+        const WLINK = JSON.stringify([
+            { ifname: 'lo', index: 1, flags: ['LOOPBACK', 'UP'], linkType: 'loopback' },
+            { ifname: 'enp2s0', index: 2, flags: ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], linkType: 'ether' },
+            { ifname: 'wlp3s0', index: 3, flags: ['BROADCAST', 'MULTICAST'], linkType: 'ether' },
+        ]);
+        const WADDR = JSON.stringify([
+            { ifname: 'enp2s0', addr_info: [{ family: 'inet', local: '192.168.1.10', prefixlen: 24, scope: 'global' }] },
+            { ifname: 'wlp3s0', addr_info: [] },
+        ]);
+        const WROUTE = JSON.stringify([{ ifname: 'enp2s0', dst: 'default' }]);
+        // (a) the device's REAL modern iw output — "Interface wlp3s0" indented
+        //     under "phy#0" — must type wlp3s0 wifi (THE fix).
+        const IW_MODERN = 'phy#0\n\tInterface wlp3s0\n\t\tifindex 3\n\t\twdev 0x1\n'
+            + '\t\taddr 8c:e4:db:05:b7:b1\n\t\ttype managed\n\t\ttxpower 0.00 dBm\n';
+        m.__setNetLive({
+            link: async () => ({ ok: true, stdout: WLINK }),
+            addr: async () => ({ ok: true, stdout: WADDR }),
+            route: async () => ({ ok: true, stdout: WROUTE }),
+            iw: async () => ({ ok: true, stdout: IW_MODERN }),
+            dns: async () => ({ ok: false, stdout: '' }),
+        });
+        const devW = await m.listNetDevices();
+        const w0 = (n) => devW.find((d) => d.name === n);
+        ok('a wireless NIC typed wifi from the MODERN iw output (indented "Interface wlp3s0" under phy#0) — the real-hardware fix',
+            w0('wlp3s0') && w0('wlp3s0').type === 'wifi',
+            w0('wlp3s0') && w0('wlp3s0').type);
+        ok('the wired NIC on the same box is still ethernet (the iw signal did not over-match)',
+            w0('enp2s0') && w0('enp2s0').type === 'ethernet',
+            w0('enp2s0') && w0('enp2s0').type);
+        // (b) the LEGACY "Device wlan0" spelling still works (no regression).
+        m.__setNetLive({
+            link: async () => ({ ok: true, stdout: WLINK }),
+            addr: async () => ({ ok: true, stdout: WADDR }),
+            route: async () => ({ ok: true, stdout: WROUTE }),
+            iw: async () => ({ ok: true, stdout: 'Device wlp3s0\n\tifindex 3\n' }),
+            dns: async () => ({ ok: false, stdout: '' }),
+        });
+        const devW2 = await m.listNetDevices();
+        const w1 = (n) => devW2.find((d) => d.name === n);
+        ok('the LEGACY iw "Device <name>" spelling still types wifi (no regression)',
+            w1('wlp3s0') && w1('wlp3s0').type === 'wifi');
+        // (c) iw ABSENT — the ip path cannot classify wifi (it reports ether),
+        //     so the card falls back to ethernet. This documents WHY the iw
+        //     parse is load-bearing: there is no second signal to fall back on.
+        m.__setNetLive({
+            link: async () => ({ ok: true, stdout: WLINK }),
+            addr: async () => ({ ok: true, stdout: WADDR }),
+            route: async () => ({ ok: true, stdout: WROUTE }),
+            iw: async () => ({ ok: false, stdout: '' }),
+            dns: async () => ({ ok: false, stdout: '' }),
+        });
+        const devW3 = await m.listNetDevices();
+        const w2 = (n) => devW3.find((d) => d.name === n);
+        ok('with iw ABSENT a wireless NIC is indistinguishable from ethernet via ip alone (documents the single-signal dependency)',
+            w2('wlp3s0') && w2('wlp3s0').type === 'ethernet',
+            w2('wlp3s0') && w2('wlp3s0').type);
+        m.__setNetLive(null);
+
+        m.__setNetLive(null);
+
         // buildNetDeviceDef(): the canonical v2 builders + the rejections
         const bd = m.buildNetDeviceDef;
         ok('eth dhcp builds {dhcp4:true} in ethernets', (() => { const r = bd({ name: 'eth0', type: 'ethernet', mode: 'dhcp' }); return r.section === 'ethernets' && r.def.dhcp4 === true; })());
         const st = bd({ name: 'eth0', type: 'ethernet', mode: 'static', address: '192.168.1.99/24', gateway: '192.168.1.1', dns: ['1.1.1.1', '8.8.8.8'] });
-        ok('eth static builds addresses + gateway4 + dns.nameservers',
+        ok('eth static builds addresses + gateway4 + canonical nameservers (NOT dns.nameservers)',
             JSON.stringify(st.def.addresses) === JSON.stringify(['192.168.1.99/24']) && st.def.gateway4 === '192.168.1.1'
-            && JSON.stringify(st.def.dns.nameservers.addresses) === JSON.stringify(['1.1.1.1', '8.8.8.8']));
+            && JSON.stringify(st.def.nameservers.addresses) === JSON.stringify(['1.1.1.1', '8.8.8.8'])
+            && !st.def.dns);
         const wf = bd({ name: 'wlp3s0', type: 'wifi', mode: 'dhcp', ssid: 'HomeNet', password: 'secret123', hidden: true });
         ok('wifi builds access-points.<ssid>.password + hidden in wifis',
             wf.section === 'wifis' && wf.def['access-points'].HomeNet.password === 'secret123' && wf.def['access-points'].HomeNet.hidden === true);
@@ -1449,15 +1569,28 @@ function ok(name, cond, extra = '') {
         ok('REJECT a wifi password shorter than 8', rej({ name: 'wlp3s0', type: 'wifi', mode: 'dhcp', ssid: 'HomeNet', password: 'short' }, /8-64/));
         ok('REJECT an unknown device type', rej({ name: 'x', type: 'banana', mode: 'dhcp' }, /unknown device type/));
 
-        // netApplyDevice(): the FULL-doc read-modify-write through the stub.
-        // Seed the default Core boilerplate (catch-alls only) so the first
-        // edit is the boilerplate-replace case; wlp3s0 is NOT covered by
-        // en*/eth* — its first edit still wipes the boilerplate (the first
-        // device edit replaces what's there, whatever the device).
+        // netApplyDevice(): the FULL-doc read-modify-write. The READ side
+        // (getNetplan) still reads the stub conf (state.netplan); the WRITE
+        // side now drives the netplan D-Bus, so the read-back comes from a
+        // recording transport (the last staged "network=<doc>" Set), NOT from
+        // state.netplan. Seed the default Core boilerplate (catch-alls only)
+        // so the first edit is the boilerplate-replace case; wlp3s0 is NOT
+        // covered by en*/eth* — its first edit still wipes the boilerplate.
+        let stagedNet = null;
+        m.__setNetplanTransport(async (spec) => {
+            if (spec.member === 'Config') return ['/io/netplan/Netplan/config/1'];
+            if (spec.member === 'Set' && /^network=/.test(spec.body[0]) && spec.body[0] !== 'network=null') {
+                stagedNet = JSON.parse(spec.body[0].replace(/^network=/, ''));
+                // model the live-netplan read-back: on a real device the next
+                // getNetplan() (snapd conf GET -> netplan D-Bus Config.Get) sees
+                // the just-applied doc, so the stub conf reflects it too.
+                state.netplan = { network: stagedNet };
+            }
+            return [true];
+        });
         state.netplan = { network: { version: 2, ethernets: { 'all-en': { dhcp4: true, match: { name: 'en*' } }, 'all-eth': { dhcp4: true, match: { name: 'eth*' } } } } };
         await m.netApplyDevice({ name: 'wlp3s0', type: 'wifi', mode: 'dhcp', ssid: 'HomeNet', password: 'secret123' });
-        await new Promise((r) => setTimeout(r, 350));
-        const netOf = () => ((state.netplan || {}).network) || {};
+        const netOf = () => stagedNet || {};
         let nw = netOf();
         ok('netApplyDevice(wifi) wrote the canonical access-points.password',
             nw.wifis && nw.wifis.wlp3s0 && nw.wifis.wlp3s0['access-points'] && nw.wifis.wlp3s0['access-points'].HomeNet
@@ -1467,7 +1600,6 @@ function ok(name, cond, extra = '') {
             !nw.ethernets, JSON.stringify(nw.ethernets));
         // a SUBSEQUENT edit is additive (the first edit's entry is kept)
         await m.netApplyDevice({ name: 'enp3s0', type: 'ethernet', mode: 'dhcp' });
-        await new Promise((r) => setTimeout(r, 350));
         nw = netOf();
         ok('a subsequent edit is additive (the first edit\u2019s wifis.wlp3s0 entry survives)',
             nw.wifis && nw.wifis.wlp3s0 && nw.wifis.wlp3s0['access-points'] && nw.wifis.wlp3s0['access-points'].HomeNet
@@ -1481,14 +1613,12 @@ function ok(name, cond, extra = '') {
             enp9: { dhcp4: true },
         } } };
         await m.netApplyDevice({ name: 'enp9', type: 'ethernet', mode: 'static', address: '10.9.9.9/24' });
-        await new Promise((r) => setTimeout(r, 350));
         nw = netOf();
         ok('mixed doc (e2e): the named entry is updated, the catch-all boilerplate is stripped',
             JSON.stringify(nw.ethernets) === JSON.stringify({ enp9: { addresses: ['10.9.9.9/24'] } }),
             JSON.stringify(nw.ethernets));
         // a device RE-TYPED leaves its old section (ethernet->wifi)
         await m.netApplyDevice({ name: 'enp9', type: 'wifi', mode: 'dhcp', ssid: 'Net', password: 'password123' });
-        await new Promise((r) => setTimeout(r, 350));
         nw = netOf();
         ok('a re-typed device leaves its OLD section (ethernets.enp9 gone)', !nw.ethernets, JSON.stringify(nw.ethernets));
         ok('a re-typed device lands in its NEW section (wifis.enp9)', nw.wifis && nw.wifis.enp9 && nw.wifis.enp9['access-points'] && nw.wifis.enp9['access-points'].Net, JSON.stringify(nw.wifis));
@@ -1498,13 +1628,13 @@ function ok(name, cond, extra = '') {
         if (ethKeys) {
             const last = Object.keys(nw.ethernets)[0];
             await m.netApplyDevice({ name: last, type: 'bridge', mode: 'dhcp', interfaces: ['enp3s0'] });
-            await new Promise((r) => setTimeout(r, 350));
             nw = netOf();
             ok('an emptied section is dropped from the doc', !nw.ethernets, JSON.stringify(nw.ethernets));
         } else {
             ok('an emptied section is dropped from the doc (already none)', !nw.ethernets);
         }
 
+        m.__setNetplanTransport(null);
         m.__setNetLive(null);
     }
 
@@ -1652,16 +1782,18 @@ function ok(name, cond, extra = '') {
         ok('the net:clear-seed bridge handler is registered (authed)',
             mainSrc.includes("ipcMain.handle('net:clear-seed'") && mainSrc.includes('requireAuth(); return clearNetSeedBoilerplate()'),
             '');
-        // the clear must sit in the SUCCESS branch (the else after the status
-        // gate), not the failure branch — extract the else-block text and look
-        // there, so a clear-on-failure mutation is caught.
-        const elseIdx = appSrc.indexOf("if (!ok) toast('negative'");
-        const elseBranch = elseIdx !== -1 ? appSrc.slice(elseIdx, elseIdx + 1200) : '';
-        const elseBlock = elseBranch.slice(elseBranch.indexOf('else {'));
-        ok('the UI clears the seed ONLY in the success (else) branch, gated on the change status',
-            elseIdx !== -1 && elseBlock.includes("core.network.clearSeed")
-            && elseBranch.slice(0, elseBranch.indexOf('else {')).indexOf('clearSeed') === -1,
-            '');
+        // the clear must sit in the SUCCESS path, AFTER applyDevice — the D-Bus
+        // apply THROWS on failure (caught by the outer catch, which never
+        // reaches clearSeed), so a resolved applyDevice is the success signal.
+        // Assert clearSeed follows the applyDevice await and is not inside a
+        // catch/finally that would run on failure.
+        const applyIdx = appSrc.indexOf('await core.network.applyDevice(cfg)');
+        const clearIdx = appSrc.indexOf('core.network.clearSeed');
+        const catchIdx = appSrc.indexOf('} catch (e) {', applyIdx === -1 ? 0 : applyIdx);
+        ok('the UI clears the seed ONLY after a successful applyDevice (the throw-on-failure path skips it)',
+            applyIdx !== -1 && clearIdx !== -1 && clearIdx > applyIdx
+            && (catchIdx === -1 || clearIdx < catchIdx),
+            'apply=' + applyIdx + ' clear=' + clearIdx + ' catch=' + catchIdx);
         // e2e: a device edit PUTs the doc; the (renderer-gated) clear then
         // removes the seed — together they leave the box with the user's
         // config and no catch-alls.
@@ -1669,23 +1801,26 @@ function ok(name, cond, extra = '') {
             'network:\n  version: 2\n  ethernets:\n    all-en:\n      dhcp4: true\n      match:\n        name: en*\n');
         m.__setNetSeedPath(seed('00-snapd-config.yaml'));
         state.netplan = { network: { version: 2, ethernets: { 'all-en': { dhcp4: true, match: { name: 'en*' } } } } };
+        // record the staged doc from the D-Bus write (the conf PUT is gone)
+        let stagedSeed = null;
+        m.__setNetplanTransport(async (spec) => {
+            if (spec.member === 'Config') return ['/io/netplan/Netplan/config/3'];
+            if (spec.member === 'Set' && /^network=/.test(spec.body[0]) && spec.body[0] !== 'network=null')
+                stagedSeed = JSON.parse(spec.body[0].replace(/^network=/, ''));
+            return [true];
+        });
         await m.netApplyDevice({ name: 'enp7', type: 'ethernet', mode: 'dhcp' });
-        // the stub settles the async 202 ~350ms later (same wait as [6]/[13.5])
-        await new Promise((r) => setTimeout(r, 350));
-        // round 55 keeps the app-side strip, so the SENT doc already has no
+        // round 55 keeps the app-side strip, so the STAGED doc already has no
         // catch-all; the file delete (round 56) is what removes it from the
-        // on-disk 00 file that snapd would otherwise re-merge.
-        ok('the device edit itself is intact (the 90-side doc carries the device, no catch-alls)',
-            state.netplan && state.netplan.network && state.netplan.network.ethernets
-            && JSON.stringify(state.netplan.network.ethernets) === JSON.stringify({ enp7: { dhcp4: true } }),
-            JSON.stringify(state.netplan));
-        // the renderer now observes the change as Done and clears the seed
-        const chg = state.changes[state.changes.length - 1];
-        ok('the apply change reached Done in the stub (the UI would proceed to clear)',
-            chg && chg.status === 'Done', JSON.stringify(chg));
+        // on-disk 00 file that would otherwise be re-merged.
+        ok('the device edit itself is intact (the staged doc carries the device, no catch-alls)',
+            stagedSeed && stagedSeed.ethernets
+            && JSON.stringify(stagedSeed.ethernets) === JSON.stringify({ enp7: { dhcp4: true } }),
+            JSON.stringify(stagedSeed));
         ok('the successful clear removes the 00 seed file (e2e)',
             m.clearNetSeedBoilerplate() === 'removed' && !fs.existsSync(seed('00-snapd-config.yaml')),
             '');
+        m.__setNetplanTransport(null);
         m.__setNetSeedPath(null);
         fs.rmSync(dir, { recursive: true, force: true });
     }

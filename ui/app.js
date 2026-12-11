@@ -1672,17 +1672,19 @@ function netCardEdit(d) {
                 for (const [nm, sw] of memberEls) if (sw.checked) cfg.interfaces.push(nm);
             }
             applyBtn.disabled = true;
-            const change = await core.network.applyDevice(cfg);
-            const done = (change && typeof change === 'object' && change.id != null) ? await waitChangeSettled(change) : null;
-            const ok = !done || !isChangeTerminal(done.status) || done.status.toLowerCase() === 'done';
-            if (!ok) toast('negative', 'Configuration not applied', name + ': ' + (done.err || done.status) + ' — the previous settings are still in effect.');
-            else {
+            // The netplan D-Bus apply is synchronous: applyDevice resolves on
+            // success (it returns null — there is no snapd change to poll) and
+            // THROWS after a Cancel/revert on failure (caught below). So a
+            // resolved call means the config was applied; a throw means it was
+            // reverted and the previous settings are still in effect.
+            await core.network.applyDevice(cfg);
+            {
                 toast('positive', 'Configuration applied', name + ' is now using the new settings.');
                 // The 00-snapd-config.yaml first-boot seed (catch-all
-                // boilerplate) is re-merged by snapd on every netplan apply,
-                // so the app's config would not be the whole truth. Delete it
-                // only once this edit has APPLIED (a failed/rolled-back change
-                // must leave the box in its original state).
+                // boilerplate) would otherwise keep DHCPing every NIC it
+                // covers, so the app's config would not be the whole truth.
+                // Delete it only once this edit has APPLIED (a failed/reverted
+                // apply must leave the box in its original state).
                 if (core.network.clearSeed) await core.network.clearSeed().catch(() => {});
             }
             state.netEditing = null;
