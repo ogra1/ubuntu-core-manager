@@ -1113,9 +1113,29 @@ function genParseListen(addr) {
 }
 
 async function loadGeneral() {
-    let doc = null;
-    try { doc = await core.snaps.confGet('core'); }
-    catch (e) { if (!(e && /no such snap|not found/i.test(String(e.message)))) toastErr(e); return; }
+    // The three independent reads (snapd core conf, the live timesync/NTP
+    // state, the live IP-forwarding state) used to be awaited SEQUENTIALLY,
+    // so the General card stayed blank for the SUM of their IPC round-trips —
+    // 1-2 s on a low-end single-core device, which read as the card "not
+    // showing up". They have no dependency on each other, so fire them in
+    // PARALLEL: the wait drops to the MAX of the three. The conditional
+    // system.info() hostname fallback below is the only sequential read left,
+    // and it is rarely reached (state.host is cached by the dashboard).
+    const confDefaults = { ntp: true, server: null };
+    const fwDefaults = { on: null, pref: false };
+    const [confR, tsR, fwR] = await Promise.all([
+        core.snaps.confGet('core').catch((e) => ({ __err: e })),
+        core.timesync.status().catch(() => null),
+        core.network.forwarding.status().catch(() => null),
+    ]);
+    // confGet error handling is preserved exactly: a "no such snap" is silent,
+    // anything else toasts and the card is left unrendered (as before).
+    if (confR && confR.__err) {
+        const e = confR.__err;
+        if (!(e && /no such snap|not found/i.test(String(e.message)))) toastErr(e);
+        return;
+    }
+    const doc = (confR && !confR.__err) ? confR : null;
     let p = { hostname: null, ssh: true, listen: null, http: null, https: null };
     try {
         const raw = (doc && typeof doc === 'object') ? doc : {};
@@ -1141,20 +1161,12 @@ async function loadGeneral() {
             if (info && info.host && info.host.hostname) osHost = info.host.hostname;
         } catch { osHost = null; }
     }
-    // Timesync / NTP (round 49f, timeserver-control interface): the LIVE on/off
-    // (org.freedesktop.timedate1.SetNTP) + the configured NTP server (the
-    // timesyncd.conf). If the interface isn't reachable (not connected / no bus
-    // in the dev container) the read fails -> default on, no server.
-    let ts = { ntp: true, server: null };
-    try { ts = await core.timesync.status().catch(() => ts); } catch { ts = { ntp: true, server: null }; }
-    // IP forwarding (round 51, network-control interface): the LIVE kernel
-    // state is the truth the switch shows (like the timesync toggle reads
-    // live SetNTP state) — if the read fails (plug not connected / dev) it
-    // renders OFF, and a set() failure toasts.
-    let fw = { on: null, pref: false };
-    try { fw = await core.network.forwarding.status().catch(() => fw); } catch { fw = { on: null, pref: false }; }
+    // Timesync / NTP (round 49f): tsR is the parallel result (null on failure
+    // -> the defaults). IP forwarding (round 51): fwR likewise (null -> OFF).
+    const ts = (tsR && typeof tsR === 'object') ? tsR : confDefaults;
+    const fw = (fwR && typeof fwR === 'object') ? fwR : fwDefaults;
     state.gen = { hostname: p.hostname, ssh: p.ssh, listen: p.listen, http: p.http, https: p.https, osHost,
-        timesyncNtp: (ts && ts.ntp === null) ? true : !!ts.ntp, timesyncServer: (ts && ts.server) || null,
+        timesyncNtp: (ts.ntp === null) ? true : !!ts.ntp, timesyncServer: (ts.server) || null,
         ipfwd: fw.on === true };
     const card = $('#genCard');
     if (card) renderGeneral();
