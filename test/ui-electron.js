@@ -72,6 +72,8 @@ const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'ucm-e2e-'));
         // authorized via root/polkit without a store macaroon (the setup
         // screen's keymap read + apply run before any store login).
         rootOk: true,
+        // round USR: the Users card state (a fresh core has no users).
+        users: [], userOps: [], userSeq: 1,
         netplanYaml: 'network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n',
     });
 
@@ -170,9 +172,9 @@ const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'ucm-e2e-'));
     // ---- round L: the SYSTEM page (the REAL journal + the REAL login1
     // read). READ-ONLY: the probe never triggers a power action.
     const sy = p.sys || {};
-    ok('the system page shows its 7 cards in the real app (nav + loaders wired)',
+    ok('the system page shows its 8 cards in the real app (nav + loaders wired)',
         sy.ok === true && sy.sy && sy.sy.viewActive === true
-        && JSON.stringify(sy.sy.cards) === JSON.stringify(['Journal', 'Snap refresh schedule', 'Memory', 'Time', 'Keyboard layout', 'Power', 'Recovery']),
+        && JSON.stringify(sy.sy.cards) === JSON.stringify(['Journal', 'Snap refresh schedule', 'Memory', 'Time', 'Keyboard layout', 'Users', 'Power', 'Recovery']),
         JSON.stringify(sy.ok ? (sy.sy && sy.sy.cards) : sy.error));
     // round MEM: the REAL memory READ (core tmp.size + swap.size through real
     // main.js + the real stub socket; a fresh stub core doc carries neither ->
@@ -200,6 +202,17 @@ const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'ucm-e2e-'));
         sy.ok === true && sy.sy && sy.sy.jrnCard && sy.sy.jrnCard.present === true
         && sy.sy.jrnCard.checked === false && sy.sy.jrnCard.state === 'Volatile',
         JSON.stringify(sy.ok ? (sy.sy && sy.sy.jrnCard) : sy.sy.error));
+    // round USR: the REAL user list READ (core.users.list -> GET /v2/users
+    // through the bridge) resolves to an array (a fresh stub core has none
+    // -> []) + the Users card DOM is present with its add form. READ-ONLY:
+    // the probe never creates/removes (that would mutate the device's SSH
+    // access in E2E).
+    ok('the REAL user list (GET /v2/users via the bridge) resolves to an array',
+        sy.ok === true && sy.sy && sy.sy.users && sy.sy.users.ok === true && typeof sy.sy.users.n === 'number',
+        JSON.stringify(sy.ok ? (sy.sy && sy.sy.users) : sy.error));
+    ok('the system page shows the USERS card (list container + add form present)',
+        sy.ok === true && sy.sy && sy.sy.usersCard && sy.sy.usersCard.present === true,
+        JSON.stringify(sy.ok ? (sy.sy && sy.sy.usersCard) : sy.error));
     // round T-KM4: the Keyboard card is present, fed by the real 98-entry list,
     // and the Apply button ships (enabled once the picker settles).
     ok('the system page shows the KEYBOARD card (picker fed, Apply button present)',

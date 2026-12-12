@@ -82,6 +82,27 @@ const ifcClone = (o) => JSON.parse(JSON.stringify(o));
    stub mirrors the live shape. */
 const NETPLAN_DOC = { network: { version: 2, ethernets: { eth0: { dhcp4: true } } } };
 
+/* round USR: the stand-in for the store's SSH-keys endpoint
+   (login.ubuntu.com/api/v2/keys/<email>, store/userinfo.go keysReply).
+   createUser looks the email up here: unknown email -> 'cannot find user';
+   an account with an EMPTY keys list -> 'no ssh keys found' (the real
+   getUserDetailsFromStore failure). The key strings are shaped like real
+   authorized_keys lines (the daemon appends its origin comment on top). */
+const SSO_KEYS = {
+    'ogra@canonical.com': {
+        username: 'ogra',
+        keys: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISTUBKEYogra ogra@laptop'],
+    },
+    'admin@example.com': {
+        username: 'admin',
+        keys: ['ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDstubkeyadmin admin@desktop'],
+    },
+    'keyless@example.com': {
+        username: 'keyless',
+        keys: [],
+    },
+};
+
 function json(res, status, body) {
     const payload = status >= 400
         ? { type: 'error', statuscode: status, result: body }
@@ -179,6 +200,55 @@ function makeServer(socketPath, state) {
                 if (!auth.ok) return json(res, 401, { kind: 'unauthenticated', message: 'unauthenticated access' });
                 state.logoutCount += 1;
                 return json(res, 200, {});
+            }
+
+            // ---- users (round USR: snapd /v2/users — SSH access via SSO) ----
+            // LIVE shape (daemon/api_users.go @8d4d073): GET -> [{id, username,
+            // email}] (rootAccess). POST {action:'create'|'remove', ...} is also
+            // rootAccess. CREATE is email-only: the daemon looks the account up
+            // in the store (store.UserInfo -> login.ubuntu.com/api/v2/keys/
+            // <email>) and installs the uploaded SSH keys; an account with no
+            // keys fails 'no ssh keys found', an unknown account 'cannot find
+            // user'. The 'device already managed' guard trips once ANY snapd
+            // user exists unless the body carries force-managed:true (the app
+            // always sends it — see main.js createUser). The SSO_KEYS table
+            // below stands in for the store's keys endpoint.
+            if (p === '/v2/users') {
+                if (!auth.ok) return json(res, 401, { kind: 'unauthorized', message: 'unauthorized access' });
+                if (req.method === 'GET') {
+                    return json(res, 200, state.users.map((u) => ({ id: u.id, username: u.username, email: u.email })));
+                }
+                if (req.method === 'POST') {
+                    const data = JSON.parse(await body());
+                    if (data.action === 'create') {
+                        const email = typeof data.email === 'string' ? data.email.trim() : '';
+                        if (!email) return json(res, 400, { kind: 'bad-request', message: "cannot create user: 'email' field is empty" });
+                        if (!data['force-managed'] && state.users.length > 0) {
+                            return json(res, 400, { kind: 'bad-request', message: 'cannot create user: device already managed' });
+                        }
+                        const acct = SSO_KEYS[email];
+                        if (!acct) return json(res, 400, { kind: 'bad-request', message: `cannot create user "${email}": cannot find user "${email}"` });
+                        if (!acct.keys || acct.keys.length === 0) {
+                            return json(res, 400, { kind: 'bad-request', message: `cannot create user "${email}": cannot create user "${acct.username}": no ssh keys found` });
+                        }
+                        const u = { id: state.userSeq++, username: acct.username, email: email, sudoer: data.sudoer === true };
+                        state.users.push(u);
+                        state.userOps.push({ action: 'create', email: email, sudoer: data.sudoer === true, 'force-managed': data['force-managed'] === true });
+                        // the daemon's single-user compat shape: ONE object.
+                        return json(res, 200, { username: u.username, 'ssh-keys': acct.keys.slice() });
+                    }
+                    if (data.action === 'remove') {
+                        const username = typeof data.username === 'string' ? data.username : '';
+                        if (!username) return json(res, 400, { kind: 'bad-request', message: 'need a username to remove' });
+                        const i = state.users.findIndex((u) => u.username === username);
+                        if (i < 0) return json(res, 400, { kind: 'bad-request', message: `user "${username}" is not known` });
+                        const [u] = state.users.splice(i, 1);
+                        state.userOps.push({ action: 'remove', username: username });
+                        return json(res, 200, { removed: [{ id: u.id, username: u.username, email: u.email }] });
+                    }
+                    if (!data.action) return json(res, 400, { kind: 'bad-request', message: 'missing user action' });
+                    return json(res, 400, { kind: 'bad-request', message: `unsupported user action "${data.action}"` });
+                }
             }
 
             // ---- system info / storage ------------------------------------
@@ -790,6 +860,10 @@ module.exports = { makeServer };
 if (require.main === module) {
     const sock = process.argv[2] || '/tmp/stub-snapd.socket';
     const state = { requests: [], snapActions: [], confSets: [], ifaceOps: [], changeSeq: 100, logoutCount: 0, prevRev: {},
+        // round USR: the Users card (snapd /v2/users). Seeded EMPTY (a fresh
+        // core has no users); userOps records every create/remove for the
+        // integration asserts; userSeq hands out ids.
+        users: [], userOps: [], userSeq: 1,
         // round T: the stub's LIVE timezone (models the real system, which
         // snapd's external-config GET reads via getTimezoneFromSystem). The
         // app never mutates it here (the SetTime/zone writes are

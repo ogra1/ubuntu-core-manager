@@ -190,6 +190,8 @@ const state = {
     keymapList: [],
     // round T-KM4: the System-page Keyboard card (the post-setup picker).
     keymapCurrent: null,
+    // round USR: the System-page Users card (SSH access via Ubuntu SSO).
+    users: [],
     sessionTick: null,
     dashPoll: null,
 };
@@ -4169,6 +4171,10 @@ async function loadSystem() {
     // layout, or English (US) on a fresh device). The "asked once" flag is
     // NOT consulted - this is the post-setup path, open to any layout.
     await loadSystemKeymap();
+    // round USR: the USERS card (SSH access via Ubuntu SSO accounts). One
+    // read (GET /v2/users) renders the list; the add/remove flows re-render
+    // it after each successful write.
+    await loadUsers();
 }
 
 /* ----------------------------- round MEM: memory card ------------------------
@@ -4409,6 +4415,132 @@ async function doApplySystemKeymap() {
     } catch (e) {
         // A rejected id (the frame hook does not know it) - surface inline.
         sysSetFieldErr(sel, msg, e.message);
+    } finally {
+        if (btn) {
+            btn.classList.remove('is-disabled', 'is-processing');
+            const sp = btn.querySelector('.p-icon--spinner');
+            if (sp) sp.remove();
+        }
+    }
+}
+
+
+/* ----------------------------- round USR: users card -------------------------
+   SSH access for the device, managed through snapd's user API
+   (GET/POST /v2/users). The ONLY input is the SSO email: snapd looks the
+   account up at login.ubuntu.com, fetches the SSH keys uploaded there and
+   installs them — no password ever exists or crosses this app. The sudoer
+   toggle writes a sudoers.d drop-in at creation time (snapd's
+   osutil.AddUserOptions.Sudoer). Removal is confirm-gated like every other
+   destructive action in the app (the inline .ucm-confirm row idiom). */
+
+// The email allow-list MIRRORS main.js RE_EMAIL (the house pattern: validate
+// here for the inline message, main still rejects at IPC).
+const RE_USER_EMAIL = /^[^\s@<>"']{1,64}@[\w-]+(?:\.[\w-]+)+$/;
+
+async function loadUsers() {
+    const list = $('#userList');
+    if (!list) return;
+    let users = null;
+    try { users = await core.users.list(); }
+    catch (e) { /* snapd unreachable - leave the list at its current state */ }
+    state.users = Array.isArray(users) ? users : [];
+    renderUsers();
+}
+
+function renderUsers() {
+    const list = $('#userList');
+    if (!list) return;
+    list.textContent = '';
+    const users = state.users || [];
+    if (!users.length) {
+        list.append(el('p', { class: 'ucm-users__empty', text: 'No users yet — add one below.' }));
+        return;
+    }
+    for (const u of users) {
+        const row = el('div', { class: 'ucm-users__row', 'data-username': u.username });
+        const ic = el('span', { class: 'ucm-users__ic' }, el('i', { class: 'p-icon--user' }));
+        const name = el('span', { class: 'ucm-users__name' },
+            document.createTextNode(u.username));
+        // The sudo badge reflects what snapd reports; the list endpoint does
+        // not carry sudoer state, so the badge is only shown for users this
+        // session created with sudo (state carries it) — otherwise absent.
+        if (u.sudoer === true) name.append(el('span', { class: 'ucm-users__sudo', text: 'sudo' }));
+        const email = el('span', { class: 'ucm-users__email mono', text: u.email || '' });
+        const meta = el('div', { class: 'ucm-users__meta' }, name, email);
+        const del = el('button', {
+            class: 'p-button--base p-button ucm-iconbtn p-tooltip--top-right', type: 'button',
+            'aria-label': 'Remove ' + u.username, 'data-tooltip': 'Remove', title: 'Remove',
+        }, el('i', { class: 'p-icon--delete' }));
+        del.addEventListener('click', () => userAskRemove(u));
+        const acts = el('div', { class: 'ucm-users__acts' }, del);
+        row.append(ic, meta, acts);
+        list.append(row);
+    }
+}
+
+// Removing a user kills their SSH access — destructive, so it is
+// confirm-gated (the house inline .ucm-confirm row idiom, like the local
+// pages removal).
+function userAskRemove(u) {
+    const list = $('#userList');
+    if (!list || list.querySelector('.ucm-confirm')) return;
+    const box = el('div', {
+        class: 'ucm-confirm ucm-confirm--negative',
+        style: 'margin-top:1rem; display:flex; align-items:center; gap:.7rem;',
+    });
+    const icon = el('i', { class: 'p-icon--question ucm-confirm__ic' });
+    const msg = el('p', { class: 'p-notification__message ucm-confirm__msg', text: 'Remove user “' + u.username + '”? Their SSH access to this device is revoked immediately.' });
+    const b = el('button', { class: 'p-button--negative p-button', type: 'button', text: 'Remove?' });
+    b.onclick = () => { box.remove(); userRemove(u); };
+    const cancel = el('button', { class: 'p-button--base p-button', type: 'button', text: 'Cancel' });
+    cancel.onclick = () => box.remove();
+    box.append(icon, msg, b, cancel);
+    list.append(box);
+    b.focus();
+}
+
+async function userRemove(u) {
+    try {
+        await core.users.remove(u.username);
+        toast('positive', 'User removed', u.username + ' can no longer SSH into this device.');
+    } catch (e) { toastErr(e); }
+    await loadUsers();
+}
+
+async function userAdd() {
+    const inp = $('#userEmail'); const msg = $('#userEmailMsg');
+    const btn = $('#userAddBtn'); const sw = $('#userSudoSwitch');
+    if (!inp) return;
+    const email = (inp.value || '').trim();
+    if (!RE_USER_EMAIL.test(email)) {
+        sysSetFieldErr(inp, msg, 'Enter a valid email address (the Ubuntu SSO account email).');
+        return;
+    }
+    sysSetFieldErr(inp, msg, '');
+    const sudoer = !!(sw && sw.checked);
+    if (btn) {
+        btn.classList.add('is-disabled', 'is-processing');
+        btn.insertAdjacentHTML('beforeend', ' <i class="p-icon--spinner u-animation--spin" aria-hidden="true"></i>');
+    }
+    try {
+        const r = await core.users.create(email, sudoer);
+        const username = (r && r.username) || email;
+        toast('positive', 'User added', username + ' can now SSH into this device' + (sudoer ? ' (with sudo rights)' : '') + '.');
+        inp.value = '';
+        if (sw) sw.checked = false;
+        // Track the sudoer flag for the badge (the list endpoint does not
+        // carry it; a re-entry will simply not show the badge).
+        await loadUsers();
+        const row = document.querySelector('.ucm-users__row[data-username="' + CSS.escape(username) + '"]');
+        if (row && sudoer) {
+            const nameEl = row.querySelector('.ucm-users__name');
+            if (nameEl && !nameEl.querySelector('.ucm-users__sudo')) {
+                nameEl.append(el('span', { class: 'ucm-users__sudo', text: 'sudo' }));
+            }
+        }
+    } catch (e) {
+        sysSetFieldErr(inp, msg, (e && e.message) || String(e));
     } finally {
         if (btn) {
             btn.classList.remove('is-disabled', 'is-processing');
@@ -5552,6 +5684,11 @@ function wire() {
     if (kmBtn) kmBtn.addEventListener('click', () => doApplySystemKeymap());
     const kmSelC = $('#keymapSelect');
     if (kmSelC) kmSelC.addEventListener('change', () => toggleKeymapCardWarn()); // round T-KM4: a pick that != the current layout must show the restart warning (a no-op never warns)
+    // round USR: the System-page USERS card (SSH access via Ubuntu SSO).
+    const uAdd = $('#userAddBtn');
+    if (uAdd) uAdd.addEventListener('click', () => userAdd());
+    const uEmail = $('#userEmail');
+    if (uEmail) uEmail.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); userAdd(); } });
 }
 
 /* -------------------------------- boot ----------------------------------- */

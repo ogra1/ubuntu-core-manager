@@ -195,6 +195,17 @@ const api = Object.freeze({
         setFlag: invoke('keymaps:set-flag'),   // () => true (persisted; set when the layout step completes)
     }),
 
+    // ---- users (round USR: SSH access via Ubuntu SSO accounts) -----------
+    // snapd /v2/users. list is an open read; create/remove are
+    // console-privileged (requireAuth in main.js). create takes the SSO
+    // EMAIL only — the SSH keys are fetched from the store; there is no
+    // password anywhere in this flow.
+    users: Object.freeze({
+        list: invoke('users:list'),                 // => [ { id, username, email } ]
+        create: invoke('users:create'),             // (email, sudoer:boolean) => { username, ssh-keys }
+        remove: invoke('users:remove'),             // (username) => { removed:[...] }
+    }),
+
     // ---- machine operations (round L: the System page) -------------------
     // Console-privileged. 'system' above is the system-INFO namespace; this
     // one is the system-OPERATIONS namespace (journal / refresh schedule /

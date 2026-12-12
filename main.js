@@ -2872,6 +2872,83 @@ async function powerScheduledRead() {
 
 
 /* ------------------------------------------------------------------ *
+ * 8h. Users (round USR: SSH access via Ubuntu SSO accounts)
+ * ------------------------------------------------------------------ *
+   The System page's Users card manages the device's SSH logins. The
+   contract is snapd's user API (daemon/api_users.go, source-verified at
+   @8d4d073):
+     GET  /v2/users  -> [{id, username, email}]            (rootAccess)
+     POST /v2/users  {action:"create", email, sudoer, ...} (rootAccess)
+     POST /v2/users  {action:"remove", username}           (rootAccess)
+   CREATE is EMAIL-ONLY by design: the daemon looks the account up in the
+   store (devicestate.CreateUser -> store.UserInfo -> GET
+   login.ubuntu.com/api/v2/keys/<email>) and installs the SSH keys the
+   account has uploaded there. No password ever exists or crosses this
+   app — the only input is the email. An account with no uploaded keys
+   fails with "no ssh keys found"; an unknown account with "cannot find
+   user". sudoer=true writes a sudoers.d drop-in (osutil.AddUserOptions).
+   All three routes are rootAccess{} — the kiosk's socket peer is root,
+   the same path every other privileged write rides (A() carries the
+   store macaroon when present, null otherwise).
+
+   force-managed: the daemon refuses a create once ANY snapd user exists
+   ("cannot create user: device already managed") unless the body carries
+   "force-managed": true — and a user DOES exist in two normal cases: the
+   app's own optional store login (POST /v2/login persists an auth user)
+   and the FIRST user this card creates (addUser -> setupLocalUser ->
+   auth.NewUser). The flag bypasses only that guard and the classic-system
+   check; the store-keys lookup still runs, so the SSO + SSH-key
+   enforcement is fully intact. This is exactly the multi-user case the
+   flag exists for. */
+
+const RE_LINUX_USER = /^[a-z_][a-z0-9_-]{0,31}\$?$/;
+
+/** GET /v2/users — the device's users (id, username, email). */
+async function listUsers() {
+    const res = await snapdRequest('GET', '/v2/users', { auth: A() });
+    const rows = Array.isArray(res) ? res : [];
+    return rows.map((u) => ({
+        id: u && u.id != null ? u.id : null,
+        username: u && typeof u.username === 'string' ? u.username : '',
+        email: u && typeof u.email === 'string' ? u.email : '',
+    }));
+}
+
+/**
+ * POST /v2/users {action:"create", email, sudoer, "force-managed":true}.
+ * Returns the created {username, ssh-keys} (the daemon's single-user
+ * compat shape — an email create answers with ONE object, not a list).
+ * Validation is strict and happens BEFORE the socket: the email must
+ * match the house RE_EMAIL allow-list, sudoer must be a real boolean.
+ */
+async function createUser(email, sudoer) {
+    if (typeof email !== 'string' || !RE_EMAIL.test(email.trim())) {
+        throw new Error('invalid email format');
+    }
+    if (typeof sudoer !== 'boolean') throw new Error('sudoer must be a boolean');
+    return snapdRequest('POST', '/v2/users', {
+        body: {
+            action: 'create',
+            email: email.trim(),
+            sudoer: sudoer,
+            'force-managed': true,
+        },
+        auth: A(),
+    });
+}
+
+/** POST /v2/users {action:"remove", username}. */
+async function removeUser(username) {
+    if (typeof username !== 'string' || !RE_LINUX_USER.test(username)) {
+        throw new Error('invalid username');
+    }
+    return snapdRequest('POST', '/v2/users', {
+        body: { action: 'remove', username: username },
+        auth: A(),
+    });
+}
+
+/* ------------------------------------------------------------------ *
  * 9. Interfaces (plug/slot control)
  * ------------------------------------------------------------------ */
 
@@ -3262,6 +3339,8 @@ const api = {
     memFieldFromDoc, memoryRead, memoryWrite, memSizeToMiB, memTmpValid, memSwapValid,
     journalFieldFromDoc, journalRead, journalWrite,
     RECOVERY_MODES, recoveryBoot,
+    // round USR: the Users card (SSH access via Ubuntu SSO accounts)
+    listUsers, createUser, removeUser, RE_LINUX_USER,
     // round RCVfix: exported so the integration e2e can drive the RAW wire
     // path (a trailing-slash POST /v2/systems/ must 404 like the daemon).
     snapdRequest, A,
@@ -3724,6 +3803,23 @@ function initElectron() {
                                         checked: jsw.checked,
                                         state: (document.querySelector('#journalPersistentState') || {}).textContent || null,
                                     } : { present: false };
+                                    // round USR: the USERS card - READ-ONLY: report
+                                    // the real user list (GET /v2/users through the
+                                    // bridge; a fresh stub core has none -> []) + the
+                                    // card DOM (present, the add form + the list
+                                    // container). The probe never creates/removes.
+                                    try {
+                                        const us = await core.users.list();
+                                        sy.users = { ok: Array.isArray(us), n: Array.isArray(us) ? us.length : 0 };
+                                    } catch (e) { sy.users = { ok: false, error: String((e && e.message) || e) }; }
+                                    const ulist = document.querySelector('#userList');
+                                    const uemail = document.querySelector('#userEmail');
+                                    const uadd = document.querySelector('#userAddBtn');
+                                    sy.usersCard = (ulist && uemail && uadd) ? {
+                                        present: true,
+                                        rows: ulist.querySelectorAll('.ucm-users__row').length,
+                                        empty: !!ulist.querySelector('.ucm-users__empty'),
+                                    } : { present: false };
                                     // round P: the REAL process read (main.js readProcs over
                                     // /proc, exposed through the preload bridge the SAME way the
                                     // app consumes it). READ-ONLY: the probe never kills anything
@@ -4008,6 +4104,14 @@ function initElectron() {
         const started = await recoveryBoot(mode);
         return { started };
     }));
+    // round USR: the Users card (SSH access via Ubuntu SSO accounts).
+    // The list is an OPEN read (like every other socket read — the emails
+    // are the device's own user list, not a secret); create/remove are
+    // console-privileged writes (requireAuth) — they mutate the device's
+    // SSH access.
+    ipcMain.handle('users:list', guard(() => listUsers()));
+    ipcMain.handle('users:create', guard((email, sudoer) => { requireAuth(); return createUser(email, sudoer); }));
+    ipcMain.handle('users:remove', guard((username) => { requireAuth(); return removeUser(username); }));
     // Power / scheduled shutdown (login1 over D-Bus; the shutdown interface
     // is D-BUS ONLY - no shell-out to poweroff/systemctl).
     ipcMain.handle('system:power', guard(async (action) => {

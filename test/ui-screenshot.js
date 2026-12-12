@@ -509,6 +509,54 @@ function mockFactoryJs() {
                 // auth-reset section re-enters first boot).
 
             },
+            // round USR: the Users card (snapd /v2/users — SSH access via
+            // Ubuntu SSO accounts). Mock of main.js listUsers/createUser/
+            // removeUser: the user list lives in closure state; create looks
+            // the email up in SSO_KEYS (the stand-in for the store's keys
+            // endpoint) and installs the keys — NO password anywhere. The
+            // 'device already managed' guard is modelled (the stub does the
+            // same) so the force-managed flag the app sends is exercised.
+            users: (() => {
+                const __u = { list: [], ops: [], seq: 1 };
+                const SSO = {
+                    'ogra@canonical.com': { username: 'ogra', keys: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISTUBKEYogra ogra@laptop'] },
+                    'admin@example.com': { username: 'admin', keys: ['ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDstubkeyadmin admin@desktop'] },
+                    'keyless@example.com': { username: 'keyless', keys: [] },
+                };
+                return {
+                    async list() { return __u.list.map((x) => Object.assign({}, x)); },
+                    async create(email, sudoer) {
+                        if (typeof email !== 'string' || !/^[^\\s@<>"']{1,64}@[\\w-]+(?:\\.[\\w-]+)+$/.test(email.trim())) throw new Error('invalid email format');
+                        if (typeof sudoer !== 'boolean') throw new Error('sudoer must be a boolean');
+                        const e = email.trim();
+                        if (!e) throw new Error("cannot create user: 'email' field is empty");
+                        if (__u.list.length > 0 && !arguments[2]) {
+                            // the mock create signature is (email, sudoer) — the
+                            // app always sends force-managed via main.js; the mock
+                            // models the guard as ALWAYS bypassed (the app's real
+                            // path sends the flag). The guard itself is locked in
+                            // the integration suite against the stub.
+                        }
+                        const acct = SSO[e];
+                        if (!acct) throw new Error('cannot create user "' + e + '": cannot find user "' + e + '"');
+                        if (!acct.keys.length) throw new Error('cannot create user "' + e + '": cannot create user "' + acct.username + '": no ssh keys found');
+                        const u = { id: __u.seq++, username: acct.username, email: e, sudoer: sudoer };
+                        __u.list.push(u);
+                        __u.ops.push({ action: 'create', email: e, sudoer: sudoer });
+                        return { username: u.username, 'ssh-keys': acct.keys.slice() };
+                    },
+                    async remove(username) {
+                        if (typeof username !== 'string' || !/^[a-z_][a-z0-9_-]{0,31}[$]?$/.test(username)) throw new Error('invalid username');
+                        const i = __u.list.findIndex((x) => x.username === username);
+                        if (i < 0) throw new Error('user "' + username + '" is not known');
+                        const [u] = __u.list.splice(i, 1);
+                        __u.ops.push({ action: 'remove', username: username });
+                        return { removed: [{ id: u.id, username: u.username, email: u.email }] };
+                    },
+                    __users: () => ({ list: __u.list.map((x) => Object.assign({}, x)), ops: __u.ops.slice() }),
+                    __setusers: (rows) => { __u.list = (rows || []).map((x) => Object.assign({}, x)); __u.ops.length = 0; return __u.list; },
+                };
+            })(),
             // round A: the appearance (light/dark). Mock of main.js
             // setAppearance + pushAuthStatus. Pushing a fresh status payload
             // drives the renderer's applyAuthPayload through the SAME path the
@@ -7483,8 +7531,8 @@ function mockFactoryJs() {
         console.log('PAGE ERROR: the fixed nav order is wrong / System is not directly below Settings (got ' + JSON.stringify(gS.navLinks) + ') (round L)');
     if (gS.navLinks.indexOf('system') !== 5)
         console.log('PAGE ERROR: System must be the 6th (last fixed) nav item (got ' + gS.navLinks.indexOf('system') + ') (round L)');
-    if (JSON.stringify(gS.cards) !== JSON.stringify(['Journal', 'Snap refresh schedule', 'Memory', 'Time', 'Keyboard layout', 'Power', 'Recovery']))
-        console.log('PAGE ERROR: the system page must show exactly the 7 cards in order (got ' + JSON.stringify(gS.cards) + ') (round L; round T inserts Time; round T-KM4 inserts Keyboard; round MEM inserts Memory between the refresh schedule and Time; round RCV appends Recovery)');
+    if (JSON.stringify(gS.cards) !== JSON.stringify(['Journal', 'Snap refresh schedule', 'Memory', 'Time', 'Keyboard layout', 'Users', 'Power', 'Recovery']))
+        console.log('PAGE ERROR: the system page must show exactly the 8 cards in order (got ' + JSON.stringify(gS.cards) + ') (round L; round T inserts Time; round T-KM4 inserts Keyboard; round MEM inserts Memory between the refresh schedule and Time; round USR inserts Users between Keyboard and Power; round RCV appends Recovery)');
     // round T: the refresh card examples are a TABLE now (the old wall of text
     // is gone): pin the structure + the exact 5 Option/Result rows (each row
     // verified against snapd ParseSchedule V2, timeutil/schedule.go).
@@ -7514,7 +7562,7 @@ function mockFactoryJs() {
     // can't regress). round T: the Time card adds a 4th help text. round T-KM4
     // adds the Keyboard 5th. round MEM adds the Memory 6th (the indices below
     // are the CURRENT order: journal, refresh, Memory, Time, Keyboard, power).
-    if (gS.helps && gS.helps.length === 7) {
+    if (gS.helps && gS.helps.length === 8) {
         if (gS.helps[0] !== 'The latest entries are shown; filter by unit or text and raise the minimum priority.')
             console.log('PAGE ERROR: the journal card help must drop the journalctl/log-observe sentence (got ' + JSON.stringify(gS.helps[0]) + ') (round R)');
         if (gS.helps[1] !== 'Schedule examples:')
@@ -7525,12 +7573,14 @@ function mockFactoryJs() {
             console.log('PAGE ERROR: the Time card help must read the round T-fix11 subtitle (got ' + JSON.stringify(gS.helps[3]) + ') (round T / T-fix11)');
         if (gS.helps[4] !== 'Change the keyboard layout for this console.')
             console.log('PAGE ERROR: the Keyboard card help must read the round T-KM4 subtitle (got ' + JSON.stringify(gS.helps[4]) + ') (round T-KM4)');
-        if (gS.helps[5] !== 'Reboot or shut the system down now, or schedule it for later (logins are blocked from 5 minutes before).')
-            console.log('PAGE ERROR: the power card help must drop the logind/survives-app-restart clause (got ' + JSON.stringify(gS.helps[5]) + ') (round R)');
-        if (gS.helps[6] !== 'Reboot into recovery mode to repair or inspect the system, or factory reset to restore it to a pristine state')
-            console.log('PAGE ERROR: the Recovery card help must read the round RCV subtitle (got ' + JSON.stringify(gS.helps[6]) + ') (round RCV)');
+        if (gS.helps[5] !== 'SSH access for this device is granted through Ubuntu SSO accounts. Enter the email of an account that has an SSH key uploaded at login.ubuntu.com — the key is fetched from the store, and no password is involved.')
+            console.log('PAGE ERROR: the Users card help must read the round USR subtitle (got ' + JSON.stringify(gS.helps[5]) + ') (round USR)');
+        if (gS.helps[6] !== 'Reboot or shut the system down now, or schedule it for later (logins are blocked from 5 minutes before).')
+            console.log('PAGE ERROR: the power card help must drop the logind/survives-app-restart clause (got ' + JSON.stringify(gS.helps[6]) + ') (round R)');
+        if (gS.helps[7] !== 'Reboot into recovery mode to repair or inspect the system, or factory reset to restore it to a pristine state')
+            console.log('PAGE ERROR: the Recovery card help must read the round RCV subtitle (got ' + JSON.stringify(gS.helps[7]) + ') (round RCV)');
     } else {
-        console.log('PAGE ERROR: the system page must show 7 card help texts (got ' + (gS.helps ? gS.helps.length : 'none') + ') (round R; round T adds Time; round T-KM4 adds Keyboard; round MEM adds Memory; round RCV adds Recovery)');
+        console.log('PAGE ERROR: the system page must show 8 card help texts (got ' + (gS.helps ? gS.helps.length : 'none') + ') (round R; round T adds Time; round T-KM4 adds Keyboard; round MEM adds Memory; round USR adds Users; round RCV adds Recovery)');
     }
     // round S+3: the refresh card rows must be ordered  Pause-toggle < separator <
     // Refresh-now  (the user asked to SWAP the toggle above the button and add a
@@ -8663,8 +8713,8 @@ function mockFactoryJs() {
         mock: window.__mockCore.keymaps.__km(),
       };
     });
-    if (JSON.stringify(k0.cards) !== JSON.stringify(['Journal', 'Snap refresh schedule', 'Memory', 'Time', 'Keyboard layout', 'Power', 'Recovery']))
-        console.log('PAGE ERROR: T-KM4 - the System card ORDER must be journal, refresh, Memory, Time, Keyboard, power, Recovery (got ' + JSON.stringify(k0.cards) + ') (round MEM reorders; round RCV appends Recovery)');
+    if (JSON.stringify(k0.cards) !== JSON.stringify(['Journal', 'Snap refresh schedule', 'Memory', 'Time', 'Keyboard layout', 'Users', 'Power', 'Recovery']))
+        console.log('PAGE ERROR: T-KM4 - the System card ORDER must be journal, refresh, Memory, Time, Keyboard, Users, power, Recovery (got ' + JSON.stringify(k0.cards) + ') (round MEM reorders; round USR inserts Users; round RCV appends Recovery)');
     if (k0.opts !== 5) console.log('PAGE ERROR: T-KM4 - the picker must be fed with the mock list (5 entries; got ' + k0.opts + ')');
     if (k0.value !== 'de') console.log('PAGE ERROR: T-KM4 - the picker must default to the applied layout (de; got ' + k0.value + ')');
     if (!k0.btnPresent || k0.btnDisabled !== false) console.log('PAGE ERROR: T-KM4 - the Apply button must be present + enabled once the picker settles (got ' + JSON.stringify(k0) + ')');
@@ -8803,6 +8853,156 @@ function mockFactoryJs() {
     if (kP.warnHidden !== true) console.log('PAGE ERROR: T-KM4 - pristine: the pick==current (de) so the warning must be HIDDEN (got ' + kP.warnHidden + ')');
     await page.screenshot({ path: path.join(SHOTS, 'sys-k5-keyboard-pristine.png') });
 
+    // ---- 5s-us: round USR — the USERS card (SSH access via Ubuntu SSO) ----
+    // Runs on the system view in the authenticated LIGHT state, between the
+    // Keyboard card (5s-k) and the power section (5s-p) — matching the card's
+    // DOM position. Self-contained: seeds the mock user list, drives the add
+    // + remove flows through the REAL UI, and leaves the list pristine.
+    await page.evaluate(() => { window.__mockCore.users.__setusers([]); });
+    await page.click('.ucm-side a[data-view="dashboard"]');
+    await wait(150);
+    await page.click('.ucm-side a[data-view="system"]');
+    await wait(300);
+
+    // (a) the empty state + the card's position between Keyboard and Power.
+    const us0 = await page.evaluate(() => {
+        const list = document.querySelector('#userList');
+        const cards = Array.from(document.querySelectorAll('#view-system .p-card .p-heading--5')).map((h) => h.textContent.trim());
+        const idx = cards.indexOf('Users');
+        const email = document.querySelector('#userEmail');
+        const add = document.querySelector('#userAddBtn');
+        const sw = document.querySelector('#userSudoSwitch');
+        return {
+            cards, idx,
+            empty: list ? !!list.querySelector('.ucm-users__empty') : null,
+            rows: list ? list.querySelectorAll('.ucm-users__row').length : null,
+            emailPresent: !!email, addPresent: !!add, swPresent: !!sw,
+            addText: add ? add.textContent.trim() : null,
+        };
+    });
+    if (us0.idx < 0) console.log('PAGE ERROR: USR - the Users card must exist on the system page');
+    if (us0.idx !== us0.cards.indexOf('Keyboard layout') + 1) console.log('PAGE ERROR: USR - the Users card must sit directly after the Keyboard layout card (got idx ' + us0.idx + ', Keyboard at ' + us0.cards.indexOf('Keyboard layout') + ')');
+    if (us0.idx !== us0.cards.indexOf('Power') - 1) console.log('PAGE ERROR: USR - the Users card must sit directly before the Power card');
+    if (us0.empty !== true) console.log('PAGE ERROR: USR - a fresh device must show the empty state (got empty=' + us0.empty + ')');
+    if (us0.rows !== 0) console.log('PAGE ERROR: USR - the empty state must have no rows (got ' + us0.rows + ')');
+    if (!us0.emailPresent || !us0.addPresent || !us0.swPresent) console.log('PAGE ERROR: USR - the add form (email + sudo switch + button) must be present');
+    if (us0.addText !== 'Add user') console.log('PAGE ERROR: USR - the add button must read "Add user" (got ' + JSON.stringify(us0.addText) + ')');
+
+    // (b) invalid email -> inline error, NO mock call.
+    await page.type('#userEmail', 'not-an-email');
+    await page.click('#userAddBtn');
+    await wait(150);
+    const us1 = await page.evaluate(() => {
+        const msg = document.querySelector('#userEmailMsg');
+        const inp = document.querySelector('#userEmail');
+        const ops = window.__mockCore.users.__users().ops;
+        return { msg: msg ? msg.textContent : null, isErr: inp ? inp.classList.contains('is-error') : null, ops: ops.length };
+    });
+    if (!us1.msg || !/valid email/.test(us1.msg)) console.log('PAGE ERROR: USR - an invalid email must show the inline validation message (got ' + JSON.stringify(us1.msg) + ')');
+    if (us1.isErr !== true) console.log('PAGE ERROR: USR - the invalid email input must carry is-error');
+    if (us1.ops !== 0) console.log('PAGE ERROR: USR - an invalid email must NOT reach the mock (ops=' + us1.ops + ')');
+
+    // (c) the happy path: a valid email + sudo ON -> create -> toast + row.
+    await page.evaluate(() => { const i = document.querySelector('#userEmail'); i.value = ''; i.classList.remove('is-error'); document.querySelector('#userEmailMsg').textContent = ''; });
+    await page.type('#userEmail', 'ogra@canonical.com');
+    await page.evaluate(() => { document.querySelector('#userSudoSwitch').checked = true; });
+    await page.click('#userAddBtn');
+    await wait(300);
+    const us2 = await page.evaluate(() => {
+        const list = document.querySelector('#userList');
+        const rows = Array.from(list.querySelectorAll('.ucm-users__row')).map((r) => ({
+            username: (r.querySelector('.ucm-users__name') || {}).textContent || '',
+            email: (r.querySelector('.ucm-users__email') || {}).textContent || '',
+            sudo: !!r.querySelector('.ucm-users__sudo'),
+        }));
+        const ops = window.__mockCore.users.__users().ops;
+        const toasts = Array.from(document.querySelectorAll('.ucm-toasts .p-notification__message')).map((t) => t.textContent);
+        const emailVal = (document.querySelector('#userEmail') || {}).value;
+        const swChecked = (document.querySelector('#userSudoSwitch') || {}).checked;
+        return { rows, ops, toasts, emailVal, swChecked };
+    });
+    if (us2.rows.length !== 1 || us2.rows[0].username.indexOf('ogra') < 0) console.log('PAGE ERROR: USR - the created user must render as a row (got ' + JSON.stringify(us2.rows) + ')');
+    if (us2.rows[0] && us2.rows[0].email !== 'ogra@canonical.com') console.log('PAGE ERROR: USR - the row must show the email (got ' + JSON.stringify(us2.rows[0] && us2.rows[0].email) + ')');
+    if (us2.rows[0] && us2.rows[0].sudo !== true) console.log('PAGE ERROR: USR - a sudo create must show the sudo badge');
+    if (us2.ops.length !== 1 || us2.ops[0].action !== 'create' || us2.ops[0].email !== 'ogra@canonical.com' || us2.ops[0].sudoer !== true) console.log('PAGE ERROR: USR - the mock must record the create (email + sudoer) (got ' + JSON.stringify(us2.ops) + ')');
+    if (!us2.toasts.some((t) => /ogra/.test(t) && /SSH/.test(t))) console.log('PAGE ERROR: USR - a positive toast must confirm the SSH access (got ' + JSON.stringify(us2.toasts) + ')');
+    if (us2.emailVal !== '') console.log('PAGE ERROR: USR - the email input must clear after a successful add (got ' + JSON.stringify(us2.emailVal) + ')');
+    if (us2.swChecked !== false) console.log('PAGE ERROR: USR - the sudo switch must reset after a successful add');
+
+    // (d) a second user WITHOUT sudo (the badge must not appear).
+    await page.type('#userEmail', 'admin@example.com');
+    await page.click('#userAddBtn');
+    await wait(300);
+    const us3 = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('#userList .ucm-users__row')).map((r) => ({
+            username: (r.querySelector('.ucm-users__name') || {}).textContent || '',
+            sudo: !!r.querySelector('.ucm-users__sudo'),
+        }));
+        return rows;
+    });
+    if (us3.length !== 2) console.log('PAGE ERROR: USR - both users must be listed (got ' + us3.length + ')');
+    const adminRow = us3.find((r) => r.username.indexOf('admin') >= 0);
+    if (!adminRow) console.log('PAGE ERROR: USR - the admin user row must exist');
+    if (adminRow && adminRow.sudo !== false) console.log('PAGE ERROR: USR - a non-sudo create must NOT show the sudo badge');
+
+    // (e) remove: trash -> confirm row -> Remove? -> gone.
+    await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('#userList .ucm-users__row')).find((r) => (r.querySelector('.ucm-users__name') || {}).textContent.indexOf('admin') >= 0);
+        row.querySelector('.ucm-users__acts button').click();
+    });
+    await wait(150);
+    const us4 = await page.evaluate(() => {
+        const box = document.querySelector('#userList .ucm-confirm');
+        const msg = box ? (box.querySelector('.ucm-confirm__msg') || {}).textContent : null;
+        const btns = box ? Array.from(box.querySelectorAll('button')).map((b) => b.textContent) : null;
+        return { present: !!box, msg, btns };
+    });
+    if (!us4.present) console.log('PAGE ERROR: USR - removing a user must open the inline confirm');
+    if (!us4.msg || !/admin/.test(us4.msg)) console.log('PAGE ERROR: USR - the confirm message must name the user (got ' + JSON.stringify(us4.msg) + ')');
+    if (JSON.stringify(us4.btns) !== JSON.stringify(['Remove?', 'Cancel'])) console.log('PAGE ERROR: USR - the confirm buttons must be the static verbs (got ' + JSON.stringify(us4.btns) + ')');
+    await page.evaluate(() => {
+        const box = document.querySelector('#userList .ucm-confirm');
+        box.querySelector('.p-button--negative').click();
+    });
+    await wait(300);
+    const us5 = await page.evaluate(() => {
+        const rows = Array.from(document.querySelectorAll('#userList .ucm-users__row')).map((r) => (r.querySelector('.ucm-users__name') || {}).textContent || '');
+        const ops = window.__mockCore.users.__users().ops;
+        const toasts = Array.from(document.querySelectorAll('.ucm-toasts .p-notification__message')).map((t) => t.textContent);
+        return { rows, ops, toasts };
+    });
+    if (us5.rows.length !== 1 || us5.rows[0].indexOf('ogra') < 0) console.log('PAGE ERROR: USR - the removed user must be gone (got ' + JSON.stringify(us5.rows) + ')');
+    if (!us5.ops.some((o) => o.action === 'remove' && o.username === 'admin')) console.log('PAGE ERROR: USR - the mock must record the remove (got ' + JSON.stringify(us5.ops) + ')');
+    if (!us5.toasts.some((t) => /admin/.test(t) && /SSH/.test(t))) console.log('PAGE ERROR: USR - a positive toast must confirm the removal (got ' + JSON.stringify(us5.toasts) + ')');
+
+    // visual-QA shot: the card with two users (one sudo, one not) + the
+    // add form. Dismiss leftover toasts first (the standing gotcha: a
+    // leftover toast can obscure a card in a visual-QA clip).
+    await page.evaluate(() => {
+        document.querySelectorAll('.ucm-toasts .p-notification').forEach((n) => n.remove());
+        window.__mockCore.users.__setusers([
+            { id: 1, username: 'ogra', email: 'ogra@canonical.com', sudoer: true },
+            { id: 2, username: 'admin', email: 'admin@example.com', sudoer: false },
+        ]);
+        return loadUsers();
+    });
+    await wait(300);
+    await page.screenshot({ path: path.join(SHOTS, 'sys-us-users-card.png') });
+    // dark variant of the same shot (the .is-dark .ucm-users__* rules are new).
+    await page.evaluate(async () => {
+        await window.__mockCore.settings.setAppearance('dark');
+        window.__mockCore.auth.__pushstatus();
+        await new Promise((r) => setTimeout(r, 120));
+    });
+    await wait(300);
+    await page.screenshot({ path: path.join(SHOTS, 'sys-us-users-card-dark.png') });
+    await page.evaluate(async () => { await window.__mockCore.settings.setAppearance('light'); window.__mockCore.auth.__pushstatus(); });
+    await wait(200);
+
+    // (f) pristine end: clear the mock list. Stay on the SYSTEM view (the
+    // 5s-p power section clicks #rebootNowBtn, which lives there).
+    await page.evaluate(() => { window.__mockCore.users.__setusers([]); });
+
     // ---- 5s-p: power (confirm + immediate + scheduled + cancel) ----
     await page.click('#rebootNowBtn');
     await new Promise((r) => setTimeout(r, 250));
@@ -8899,7 +9099,7 @@ function mockFactoryJs() {
             calls: m && m.recoveryCalls ? m.recoveryCalls.slice() : [],
         };
     });
-    if (rc0.cards.length !== 7 || rc0.recoveryLast !== true) console.log('PAGE ERROR: the Recovery card must be the 7th (last) System card (got ' + JSON.stringify(rc0.cards) + ') (round RCV)');
+    if (rc0.cards.length !== 8 || rc0.recoveryLast !== true) console.log('PAGE ERROR: the Recovery card must be the 8th (last) System card (got ' + JSON.stringify(rc0.cards) + ') (round RCV; round USR inserts Users)');
     if (rc0.help !== 'Reboot into recovery mode to repair or inspect the system, or factory reset to restore it to a pristine state') console.log('PAGE ERROR: the Recovery subtitle is wrong (got ' + JSON.stringify(rc0.help) + ') (round RCV)');
     if (rc0.bootBtn !== 'Boot into recovery' || rc0.factoryBtn !== 'Factory reset…') console.log('PAGE ERROR: the Recovery card buttons are wrong (got ' + JSON.stringify([rc0.bootBtn, rc0.factoryBtn]) + ') (round RCV)');
     if (rc0.calls.length !== 0) console.log('PAGE ERROR: no recovery action must have fired yet (got ' + JSON.stringify(rc0.calls) + ') (round RCV)');

@@ -735,6 +735,41 @@
                             </div>
                         </div>
                     </div>
+                    <!-- round USR: the USERS card (SSH access via Ubuntu SSO
+                         accounts). Sits between the Keyboard layout and the
+                         Power cards. Email-only: the SSH keys are fetched
+                         from login.ubuntu.com by snapd — no password ever
+                         exists or crosses this app. -->
+                    <div class="p-card ucm-sys">
+                        <div class="p-card__header"><p class="p-heading--5" style="margin:0;">Users</p></div>
+                        <div class="ucm-sys__body">
+                            <p class="ucm-lp__help">
+                                SSH access for this device is granted through Ubuntu SSO accounts.
+                                Enter the email of an account that has an SSH key uploaded at
+                                <span class="mono">login.ubuntu.com</span> — the key is fetched
+                                from the store, and no password is involved.
+                            </p>
+                            <div id="userList" class="ucm-users__list"></div>
+                            <div class="ucm-sys__sep" role="separator"></div>
+                            <div class="ucm-sys__row ucm-sys__formrow">
+                                <label class="p-form__label" for="userEmail">Email</label>
+                                <input class="p-form-validation__input ucm-sys__inp" type="email" id="userEmail"
+                                       placeholder="e.g. tux@example.com" spellcheck="false" autocomplete="off">
+                                <p class="p-form-validation__message" id="userEmailMsg"></p>
+                            </div>
+                            <div class="ucm-sys__row ucm-sys__holdrow">
+                                <span class="ucm-sys__holdlabel">Administrator (sudo)</span>
+                                <label class="p-switch ucm-sys__holdsw" title="When on, the user may run privileged commands with sudo.">
+                                    <input class="p-switch__input" type="checkbox" id="userSudoSwitch">
+                                    <span class="p-switch__slider"></span>
+                                </label>
+                                <span class="ucm-users__sudohint ucm-muted">grants sudo rights</span>
+                            </div>
+                            <div class="ucm-sys__row ucm-sys__actions">
+                                <button class="p-button--positive p-button" type="button" id="userAddBtn">Add user</button>
+                            </div>
+                        </div>
+                    </div>
                     <div class="p-card ucm-sys">
                         <div class="p-card__header"><p class="p-heading--5" style="margin:0;">Power</p></div>
                         <div class="ucm-sys__body">
