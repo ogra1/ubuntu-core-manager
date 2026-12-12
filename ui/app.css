@@ -1720,7 +1720,6 @@ button.is-disabled { pointer-events: none; opacity: .6; }
 .ucm-users__email { font-size: .8rem; color: #757575; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ucm-users__acts { flex: 0 0 auto; display: flex; gap: .15rem; }
 .ucm-users__acts .ucm-iconbtn { margin: 0; }
-.ucm-users__sudohint { font-size: .8rem; }
 .is-dark .ucm-users__empty { color: #8c8c8c; }
 .is-dark .ucm-users__row { border-color: #3a3a3a; background: #262626; }
 .is-dark .ucm-users__ic { color: #a8a8a8; }

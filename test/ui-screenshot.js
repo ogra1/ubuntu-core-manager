@@ -7573,7 +7573,7 @@ function mockFactoryJs() {
             console.log('PAGE ERROR: the Time card help must read the round T-fix11 subtitle (got ' + JSON.stringify(gS.helps[3]) + ') (round T / T-fix11)');
         if (gS.helps[4] !== 'Change the keyboard layout for this console.')
             console.log('PAGE ERROR: the Keyboard card help must read the round T-KM4 subtitle (got ' + JSON.stringify(gS.helps[4]) + ') (round T-KM4)');
-        if (gS.helps[5] !== 'SSH access for this device is granted through Ubuntu SSO accounts. Enter the email of an account that has an SSH key uploaded at login.ubuntu.com — the key is fetched from the store, and no password is involved.')
+        if (gS.helps[5] !== 'SSH access for this device is granted through Ubuntu SSO accounts. Enter the email of an account that has an SSH key uploaded at login.ubuntu.com.')
             console.log('PAGE ERROR: the Users card help must read the round USR subtitle (got ' + JSON.stringify(gS.helps[5]) + ') (round USR)');
         if (gS.helps[6] !== 'Reboot or shut the system down now, or schedule it for later (logins are blocked from 5 minutes before).')
             console.log('PAGE ERROR: the power card help must drop the logind/survives-app-restart clause (got ' + JSON.stringify(gS.helps[6]) + ') (round R)');
@@ -8878,6 +8878,11 @@ function mockFactoryJs() {
             rows: list ? list.querySelectorAll('.ucm-users__row').length : null,
             emailPresent: !!email, addPresent: !!add, swPresent: !!sw,
             addText: add ? add.textContent.trim() : null,
+            sudoRowText: (function () {
+                const row = document.querySelector('#userSudoSwitch');
+                const hr = row ? row.closest('.ucm-sys__holdrow') : null;
+                return hr ? hr.textContent.replace(/\s+/g, ' ').trim() : null;
+            })(),
         };
     });
     if (us0.idx < 0) console.log('PAGE ERROR: USR - the Users card must exist on the system page');
@@ -8886,6 +8891,7 @@ function mockFactoryJs() {
     if (us0.empty !== true) console.log('PAGE ERROR: USR - a fresh device must show the empty state (got empty=' + us0.empty + ')');
     if (us0.rows !== 0) console.log('PAGE ERROR: USR - the empty state must have no rows (got ' + us0.rows + ')');
     if (!us0.emailPresent || !us0.addPresent || !us0.swPresent) console.log('PAGE ERROR: USR - the add form (email + sudo switch + button) must be present');
+    if (us0.sudoRowText !== 'Administrator (sudo)') console.log('PAGE ERROR: USR - the sudo row must carry ONLY the informative label (the redundant hint was removed; got ' + JSON.stringify(us0.sudoRowText) + ')');
     if (us0.addText !== 'Add user') console.log('PAGE ERROR: USR - the add button must read "Add user" (got ' + JSON.stringify(us0.addText) + ')');
 
     // (b) invalid email -> inline error, NO mock call.
