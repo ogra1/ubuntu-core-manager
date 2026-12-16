@@ -58,6 +58,20 @@ for (i = 0; i < 36; i++) {
 }
 
 uc_logo_raw = Image("ubuntu-core.png");
+# Wordmark: pre-rendered PNG (Ubuntu Regular 22px, white on transparent).
+# Image.Text CANNOT be used for the boot path: the initrd ships
+# label-freetype.so, which loads the font from the ABSOLUTE path
+# /usr/share/fonts/Plymouth.ttf — and the Ubuntu Core initrd (core-initrd
+# install_misc) does NOT ship that font file (nor fontconfig for the
+# fc-match fallback), so Image.Text returns NULL for the whole boot.
+# The shutdown Plymouth is a fresh daemon on the full root filesystem,
+# where the font IS present, which is why the text only showed there.
+# A static PNG loads via Image() exactly like the frames/logo above and
+# renders in BOTH phases. Regenerate with:
+#   convert -density 96 -font Plymouth.ttf -pointsize 22 \
+#     -background none -fill white label:"Ubuntu Core Manager" \
+#     -trim +repage -bordercolor none -border 2 PNG32:wordmark.png
+wordmark_raw = Image("wordmark.png");
 
 # ---------------------------------------------------------------- layout
 # Recomputed on every refresh so the theme survives resolution changes.
@@ -71,12 +85,13 @@ fun layout() {
     global.mark_x = global.W / 2 - global.mark_size / 2;
     global.mark_y = Math.Int(global.H * 0.42) - global.mark_size / 2;
 
-    # Wordmark below the mark.
-    global.text_img = Image.Text("Ubuntu Core Manager",
-                                 WHITE_R, WHITE_G, WHITE_B, 1.0,
-                                 "Ubuntu, sans-serif 22", "center");
-    global.text_x = global.W / 2 - global.text_img.GetWidth() / 2;
-    global.text_y = global.mark_y + global.mark_size + Math.Int(global.H * 0.03);
+    # Wordmark below the mark: the pre-rendered wordmark.png (see the asset
+    # note above — Image.Text is unusable in the initrd, which has no font).
+    if (wordmark_raw != NULL) {
+        global.text_img = wordmark_raw;
+        global.text_x = global.W / 2 - global.text_img.GetWidth() / 2;
+        global.text_y = global.mark_y + global.mark_size + Math.Int(global.H * 0.03);
+    }
 
     # Ubuntu Core logo bottom center, lifted off the bottom edge by a
     # 6%-of-height margin so it does not look glued to the screen bottom.
