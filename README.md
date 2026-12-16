@@ -3,6 +3,10 @@
 Hardened **Electron kiosk** for managing an **Ubuntu Core** device from a
 locked-down terminal. 
 
+While it is designed to be bundled in pre-installed Ubuntu Core imagesm you can also directly install it from the snap store: https://snapcraft.io/ubuntu-core-manager
+
+If you pre-install it in an image, make sure to define at least the snapd-control interface connection in your gadget snap (all other interfaces of the app can be managed through the UI itself then).
+
 ## Screenshots
 
 Main dashboard
