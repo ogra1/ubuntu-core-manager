@@ -126,14 +126,24 @@ html, body {
     padding: 1.2rem 1.1rem;
     border-bottom: 1px solid rgba(255, 255, 255, .14);
 }
+/* the real UCM Control Center mark (branding/ucm-icon.svg, shipped to
+   build/images/ucm-icon.svg like the suru set above). Option A: NO white
+   circle — the rounded-square tile sits directly on the rail. Its #262626
+   tile fill equals --ucm-aubergine (the rail color in BOTH themes), so the
+   tile edge is invisible and the orange hub reads as a floating mark; the
+   mark is theme-invariant by construction (no glyph flip, no filter). */
 .ucm-brand__logo {
     width: 2.4rem; height: 2.4rem;
-    display: grid; place-items: center;
-    background: #fff;
-    border-radius: 50%;
     flex: 0 0 auto;
 }
-.ucm-brand__logo .p-icon { color: var(--ucm-aubergine); }
+.ucm-brand__mark {
+    display: block;
+    width: 100%; height: 100%;
+    background-repeat: no-repeat;
+    background-size: contain;
+    background-position: center;
+    background-image: url("../build/images/ucm-icon.svg");
+}
 .ucm-brand__name { font-weight: 400; font-size: 1rem; line-height: 1.15; }
 .ucm-brand__sub { font-size: .72rem; color: rgba(255,255,255,.6); }
 
@@ -516,13 +526,13 @@ html, body {
 .is-dark .ucm-deploy { background: #262626; border-color: #333; }
 .is-dark .ucm-session-chip { background: #2a2a2a; border-color: #3a3a3a; color: #d8d8d8; }
 /* round F: the brand logo is the sidebar's fixed identity — it does NOT
-   change with the theme (the user's ask). The base .ucm-brand__logo is a
-   #fff circle with a black user glyph (the .p-icon--user is a theme-flip
-   dual data-URI: black in light, white in dark). Round C wrongly darkened the
+   change with the theme (the user's ask). Round C wrongly darkened the
    circle to #262626 (blending it into the rail); those two rules are removed.
-   The round-F dark rule below keeps the circle #fff and forces the glyph
-   back to BLACK (filter brightness(0)) so it stays visible on the white
-   circle — i.e. the dark logo is pixel-identical to the light one. */
+   The icon-swap arc later replaced the white circle + theme-flip user glyph
+   with the real UCM Control Center mark (.ucm-brand__mark, a static
+   orange-on-#262626 tile) — theme-invariant by construction, so the round-F
+   dark brightness(0) rule below is retired (it would flatten the colored
+   mark to black). */
 /* the explicitly-mid-grey text carriers (labels / hints / counts / captions)
    that the inherited flip does not reach */
 .is-dark .ucm-stat__label,
@@ -653,12 +663,9 @@ html, body {
    dark) — pin it back to black so the "black stripe next to the orange" is
    identical in both themes. (The orange border-left is already theme-
    independent: --ucm-orange.) */
-/* the logo circle stays #fff, but the .p-icon--user is a theme-flip dual
-   data-URI (black glyph in light, WHITE glyph in dark) — on the #fff circle
-   the dark white glyph would be invisible. Force it back to solid black so
-   the logo is identical in both themes. (brightness(0) = the inverse of
-   round D's brightness(0) invert(1) white-icon idiom.) */
-.is-dark .ucm-brand__logo i { filter: brightness(0); }
+/* (retired with the icon swap: the .ucm-brand__mark is a static colored
+   asset — a brightness(0) filter here would flatten the orange hub to
+   black. The mark needs no dark-mode handling at all.) */
 .is-dark .ucm-side .p-side-navigation__link.is-active::before { background-color: #000; }
 
 /* F3: the lock counter pill's yellow countdown phase. Its light palette

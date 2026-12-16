@@ -9425,7 +9425,7 @@ function mockFactoryJs() {
 
     // ---- 6a3. round F: three dark-polish fixes — (F1) the config page's
     //      Services card (service NAME + BOOT STATUS) that read faint, (F2) the
-    //      sidebar (the logo circle + the active-item stripe must NOT change
+    //      sidebar (the logo mark + the active-item stripe must NOT change
     //      with the theme), (F3) the lock pill's yellow countdown now matches
     //      the reset warning's dark caution. The light read is the regression
     //      proof (F1 light greys + F2 light sidebar + F3 light amber unchanged).
@@ -9441,7 +9441,7 @@ function mockFactoryJs() {
     const readF = () => page.evaluate(() => {
         const col = (sel) => { const e = document.querySelector(sel); return e ? getComputedStyle(e).color : null; };
         const bg = (sel) => { const e = document.querySelector(sel); return e ? getComputedStyle(e).backgroundColor : null; };
-        const i = document.querySelector('.ucm-brand__logo i');
+        const mk = document.querySelector('.ucm-brand__mark');
         const active = document.querySelector('.ucm-side .p-side-navigation__link.is-active');
         const svc = document.querySelector('.ucm-svc');
         const chip = document.querySelector('#sessionChip');
@@ -9459,7 +9459,8 @@ function mockFactoryJs() {
             svcName: col('.ucm-svc__name'),
             svcBoot: col('.ucm-svc__boot'),
             logoBg: bg('.ucm-brand__logo'),
-            logoGlyphFilter: i ? getComputedStyle(i).filter : null,
+            logoMarkBg: mk ? getComputedStyle(mk).backgroundImage : null,
+            logoMarkFilter: mk ? getComputedStyle(mk).filter : null,
             stripeBeforeBg: active ? getComputedStyle(active, '::before').backgroundColor : null,
             stripeBorderLeft: active ? getComputedStyle(active).borderLeftColor : null,
             chipWarn: chipWarn,
@@ -9474,8 +9475,8 @@ function mockFactoryJs() {
     if (fLight.svcName !== 'rgb(59, 59, 59)' || fLight.svcBoot !== 'rgb(117, 117, 117)')
         console.log('PAGE ERROR: F1 — the LIGHT service name/boot must be #3b3b3b/#757575 (got ' + JSON.stringify([fLight.svcName, fLight.svcBoot]) + ') (round F)');
     // F2 light: the sidebar is logo #fff / no glyph filter / black stripe / orange border.
-    if (fLight.logoBg !== 'rgb(255, 255, 255)' || fLight.logoGlyphFilter !== 'none' || fLight.stripeBeforeBg !== 'rgb(0, 0, 0)' || fLight.stripeBorderLeft !== 'rgb(233, 84, 32)')
-        console.log('PAGE ERROR: F2 — the LIGHT sidebar must be logo #fff / no glyph filter / black stripe / orange border (got ' + JSON.stringify([fLight.logoBg, fLight.logoGlyphFilter, fLight.stripeBeforeBg, fLight.stripeBorderLeft]) + ') (round F)');
+    if (fLight.logoBg !== 'rgba(0, 0, 0, 0)' || !/ucm-icon\.svg/.test(fLight.logoMarkBg || '') || fLight.logoMarkFilter !== 'none' || fLight.stripeBeforeBg !== 'rgb(0, 0, 0)' || fLight.stripeBorderLeft !== 'rgb(233, 84, 32)')
+        console.log('PAGE ERROR: F2 — the LIGHT sidebar must be logo = ucm-icon mark on a transparent slot / no filter / black stripe / orange border (got ' + JSON.stringify([fLight.logoBg, fLight.logoMarkBg, fLight.logoMarkFilter, fLight.stripeBeforeBg, fLight.stripeBorderLeft]) + ') (icon swap)');
     // F3 light: the chip warning keeps its light amber (round F only changes dark).
     if (fLight.chipWarn.color !== 'rgb(138, 90, 0)' || fLight.chipWarn.bg !== 'rgba(249, 155, 17, 0.1)' || fLight.chipWarn.border !== 'rgba(249, 155, 17, 0.5)')
         console.log('PAGE ERROR: F3 — the LIGHT chip warning must keep its light amber (got ' + JSON.stringify(fLight.chipWarn) + ') (round F)');
@@ -9497,10 +9498,12 @@ function mockFactoryJs() {
     if (fDark.svcBoot !== 'rgb(168, 168, 168)')
         console.log('PAGE ERROR: F1 — the dark service boot status must be #a8a8a8 (got ' + fDark.svcBoot + ') (round F)');
     // F2: the sidebar is THEME-INDEPENDENT — dark must equal the light values.
-    if (fDark.logoBg !== 'rgb(255, 255, 255)')
-        console.log('PAGE ERROR: F2 — the dark logo circle must stay #fff (not change with the theme; got ' + fDark.logoBg + ') (round F)');
-    if (fDark.logoGlyphFilter !== 'brightness(0)')
-        console.log('PAGE ERROR: F2 — the dark logo glyph must be forced black on the #fff circle (filter brightness(0), got ' + fDark.logoGlyphFilter + ' — the theme-flip white glyph would vanish on white) (round F)');
+    if (fDark.logoBg !== 'rgba(0, 0, 0, 0)')
+        console.log('PAGE ERROR: F2 — the dark logo slot must stay transparent (not change with the theme; got ' + fDark.logoBg + ') (icon swap)');
+    if (!/ucm-icon\.svg/.test(fDark.logoMarkBg || ''))
+        console.log('PAGE ERROR: F2 — the dark logo mark must keep the ucm-icon.svg asset (got ' + fDark.logoMarkBg + ') (icon swap)');
+    if (fDark.logoMarkFilter !== 'none')
+        console.log('PAGE ERROR: F2 — the dark logo mark must NOT be filtered (a brightness(0) filter would flatten the orange hub to black; got ' + fDark.logoMarkFilter + ') (icon swap)');
     if (fDark.stripeBeforeBg !== 'rgb(0, 0, 0)')
         console.log('PAGE ERROR: F2 — the dark active stripe must stay black (not flip to white; got ' + fDark.stripeBeforeBg + ') (round F)');
     if (fDark.stripeBorderLeft !== 'rgb(233, 84, 32)')
