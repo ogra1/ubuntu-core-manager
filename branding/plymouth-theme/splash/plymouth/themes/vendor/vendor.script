@@ -1,0 +1,181 @@
+# vendor.script — Ubuntu Core Manager animated boot splash
+#
+# Plymouth "script" plugin theme. Installed as
+# /splash/plymouth/themes/vendor/ in the gadget snap; ALL assets (frames,
+# sweep ring, logos) live in this SAME vendor/ directory — the boot looks
+# for them relative to ImageDir, so nothing may sit above it in splash/.
+#
+# Design:
+#   - Black background (matches Plymouth's screen; no visible rectangle)
+#   - UCM control-center mark centered slightly above middle, with the four
+#     orbit nodes rotating slowly (36-frame loop, frame from refresh counter)
+#   - A "comet" progress ring around the mark: sweep-00..35 are 36 rotations
+#     of a 300deg arc with a 60deg gap and a bright leading tip. The frame
+#     advances on a FREE-RUNNING timer (every 3 refresh ticks, ~6 fps), so
+#     the ring spins continuously during the whole boot REGARDLESS of the
+#     (slow, event-driven, often-stalled) boot-progress value. This is the
+#     fix for "no cycle / only a few px of circle every few seconds": the
+#     old version tied the indicator to boot progress, which barely moves.
+#   - "Ubuntu Core Manager" wordmark below the mark
+#   - Ubuntu Core logo bottom-center (same asset the stock theme uses)
+#   - Boot messages (Plymouth.SetMessageFunction) above the bottom logo
+#
+# API notes (verified against script.so in plymouth 24.004 / Ubuntu 24.04):
+#   Image(filename), Image.Text(text, r, g, b, a, font, align),
+#   image.Scale(w, h), image.Crop(x, y, w, h), image.Rotate(angle),
+#   Sprite(), sprite.SetImage(image), sprite.SetPosition(x, y, z),
+#   sprite.SetOpacity(v), sprite.SetZ(v), Window.GetWidth/GetHeight(),
+#   Math.Sin/Cos/Pi/Int/Clamp/Max/Abs, Plymouth.SetRefreshFunction,
+#   Plymouth.SetBootProgressFunction, Plymouth.SetMessageFunction,
+#   Plymouth.SetDisplayNormalFunction, Plymouth.SetQuitFunction.
+#   Refresh runs ~50x/second; the theme MUST redraw in the refresh callback.
+
+# ---------------------------------------------------------------- colors
+ORANGE_R = 0.913; ORANGE_G = 0.329; ORANGE_B = 0.125;   # #e95420
+WHITE_R = 1.0;    WHITE_G = 1.0;    WHITE_B = 1.0;
+GREY_R = 0.6;     GREY_G = 0.6;     GREY_B = 0.6;
+
+# ---------------------------------------------------------------- assets
+# ImageDir is the vendor/ dir itself; images load by bare filename.
+# NOTE: the Plymouth script plugin has NO String.Format (the String object
+# only provides CharAt/SubString/Length), so the zero-padded filenames are
+# listed as array literals. Array literals + numeric indexing are supported
+# (verified against the upstream test-suite: values=[10,20,30]; values[1]).
+frame_names = ["frame-00.png", "frame-01.png", "frame-02.png", "frame-03.png", "frame-04.png", "frame-05.png", "frame-06.png", "frame-07.png", "frame-08.png", "frame-09.png", "frame-10.png", "frame-11.png", "frame-12.png", "frame-13.png", "frame-14.png", "frame-15.png", "frame-16.png", "frame-17.png", "frame-18.png", "frame-19.png", "frame-20.png", "frame-21.png", "frame-22.png", "frame-23.png", "frame-24.png", "frame-25.png", "frame-26.png", "frame-27.png", "frame-28.png", "frame-29.png", "frame-30.png", "frame-31.png", "frame-32.png", "frame-33.png", "frame-34.png", "frame-35.png"];
+sweep_names = ["sweep-00.png", "sweep-01.png", "sweep-02.png", "sweep-03.png", "sweep-04.png", "sweep-05.png", "sweep-06.png", "sweep-07.png", "sweep-08.png", "sweep-09.png", "sweep-10.png", "sweep-11.png", "sweep-12.png", "sweep-13.png", "sweep-14.png", "sweep-15.png", "sweep-16.png", "sweep-17.png", "sweep-18.png", "sweep-19.png", "sweep-20.png", "sweep-21.png", "sweep-22.png", "sweep-23.png", "sweep-24.png", "sweep-25.png", "sweep-26.png", "sweep-27.png", "sweep-28.png", "sweep-29.png", "sweep-30.png", "sweep-31.png", "sweep-32.png", "sweep-33.png", "sweep-34.png", "sweep-35.png"];
+
+mark_frames = [];
+for (i = 0; i < 36; i++) {
+    img = Image(frame_names[i]);
+    if (img != NULL) mark_frames[i] = img;
+}
+
+# Comet sweep ring: 36 rotations of a 300deg arc + gap + bright tip.
+sweep_frames = [];
+for (i = 0; i < 36; i++) {
+    img = Image(sweep_names[i]);
+    if (img != NULL) sweep_frames[i] = img;
+}
+
+uc_logo_raw = Image("ubuntu-core.png");
+
+# ---------------------------------------------------------------- layout
+# Recomputed on every refresh so the theme survives resolution changes.
+fun layout() {
+    global.W = Window.GetWidth();
+    global.H = Window.GetHeight();
+
+    # Mark: 240px source frames, scaled to ~22% of screen height, centered
+    # slightly above the middle (y = 0.42 H).
+    global.mark_size = Math.Int(global.H * 0.22);
+    global.mark_x = global.W / 2 - global.mark_size / 2;
+    global.mark_y = Math.Int(global.H * 0.42) - global.mark_size / 2;
+
+    # Wordmark below the mark.
+    global.text_img = Image.Text("Ubuntu Core Manager",
+                                 WHITE_R, WHITE_G, WHITE_B, 1.0,
+                                 "Ubuntu, sans-serif 22", "center");
+    global.text_x = global.W / 2 - global.text_img.GetWidth() / 2;
+    global.text_y = global.mark_y + global.mark_size + Math.Int(global.H * 0.03);
+
+    # Ubuntu Core logo bottom center (stock-theme position: y = 7/8 H).
+    global.uc_w = Math.Int(global.W / 5);
+    global.uc_img = uc_logo_raw.Scale(global.uc_w,
+        Math.Int(global.uc_w * uc_logo_raw.GetHeight() / uc_logo_raw.GetWidth()));
+    global.uc_x = global.W / 2 - global.uc_img.GetWidth() / 2;
+    global.uc_y = Math.Int(global.H * 7 / 8);
+
+    # Message line just above the UC logo.
+    global.msg_y = global.uc_y - Math.Int(global.H * 0.06);
+}
+
+# ---------------------------------------------------------------- sprites
+mark_sprite = Sprite();
+text_sprite = Sprite();
+uc_sprite = Sprite();
+msg_sprite = Sprite();
+sweep_sprite = Sprite();
+
+# ---------------------------------------------------------------- state
+global.frame_cnt = 0;
+global.mark_idx = 0;
+global.sweep_idx = 0;
+global.msg_img = NULL;
+global.layout_ok = 0;
+
+# ---------------------------------------------------------------- callbacks
+fun refresh_callback() {
+    if (!global.layout_ok) { layout(); global.layout_ok = 1; }
+
+    # Advance both animations on a free-running counter (~50 refreshes/s).
+    # Mark: every 3 ticks (~6 fps). Sweep: every 2 ticks (~10 fps, a touch
+    # faster so the ring reads as lively motion).
+    global.frame_cnt++;
+    if (global.frame_cnt % 3 == 0) global.mark_idx = (global.mark_idx + 1) % 36;
+    if (global.frame_cnt % 2 == 0) global.sweep_idx = (global.sweep_idx + 1) % 36;
+
+    # --- rotating mark
+    if (mark_frames[global.mark_idx] != NULL) {
+        scaled = mark_frames[global.mark_idx].Scale(global.mark_size, global.mark_size);
+        mark_sprite.SetImage(scaled);
+        mark_sprite.SetPosition(global.mark_x, global.mark_y, 100);
+        mark_sprite.SetOpacity(1);
+    }
+
+    # --- comet sweep ring around the mark (free-running, always moving)
+    if (sweep_frames[global.sweep_idx] != NULL) {
+        sweep_size = Math.Int(global.mark_size * 1.30);
+        scaled_sweep = sweep_frames[global.sweep_idx].Scale(sweep_size, sweep_size);
+        sweep_sprite.SetImage(scaled_sweep);
+        sweep_sprite.SetPosition(global.mark_x + global.mark_size / 2 - sweep_size / 2,
+                                 global.mark_y + global.mark_size / 2 - sweep_size / 2, 90);
+        sweep_sprite.SetOpacity(1);
+    }
+
+    # --- wordmark
+    if (global.text_img != NULL) {
+        text_sprite.SetImage(global.text_img);
+        text_sprite.SetPosition(global.text_x, global.text_y, 100);
+        text_sprite.SetOpacity(1);
+    }
+
+    # --- Ubuntu Core logo
+    if (uc_logo_raw != NULL) {
+        uc_sprite.SetImage(global.uc_img);
+        uc_sprite.SetPosition(global.uc_x, global.uc_y, 100);
+        uc_sprite.SetOpacity(1);
+    }
+
+    # --- boot message
+    if (global.msg_img != NULL) {
+        msg_sprite.SetImage(global.msg_img);
+        msg_sprite.SetPosition(global.W / 2 - global.msg_img.GetWidth() / 2,
+                               global.msg_y, 200);
+        msg_sprite.SetOpacity(1);
+    }
+}
+
+fun boot_progress_callback(duration, progress) {
+    # Progress is no longer used to drive the ring (it stalls during boot).
+    # Kept as a no-op so the callback registration stays valid.
+}
+
+fun message_callback(message) {
+    global.msg_img = Image.Text(message, GREY_R, GREY_G, GREY_B, 1.0,
+                                "Ubuntu, sans-serif 14", "center");
+}
+
+fun display_normal_callback() {
+    # nothing extra to hide; splash elements stay
+}
+
+fun quit_callback() {
+}
+
+Plymouth.SetRefreshFunction(refresh_callback);
+Plymouth.SetBootProgressFunction(boot_progress_callback);
+Plymouth.SetMessageFunction(message_callback);
+Plymouth.SetDisplayNormalFunction(display_normal_callback);
+Plymouth.SetQuitFunction(quit_callback);
+
+refresh_callback();

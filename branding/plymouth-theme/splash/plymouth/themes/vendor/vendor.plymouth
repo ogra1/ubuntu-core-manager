@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Ubuntu Core Manager
+Description=Animated boot splash for Ubuntu Core Manager
+ModuleName=script
+
+[script]
+ImageDir=/run/mnt/gadget/splash/plymouth/themes/vendor
+ScriptFile=/run/mnt/gadget/splash/plymouth/themes/vendor/vendor.script
