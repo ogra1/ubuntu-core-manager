@@ -7,6 +7,8 @@ While it is designed to be bundled in pre-installed Ubuntu Core images, you can 
 
 If you pre-install it in an image, make sure to define at least the snapd-control interface connection in your gadget snap (all other interfaces of the app can be managed through the UI itself then).
 
+An x86 PC image that bundles Ubuntu Core Manager can be downloaded from the Releases page of https://github.com/ogra1/ucm-concept-image
+
 ## Screenshots
 
 Main dashboard
