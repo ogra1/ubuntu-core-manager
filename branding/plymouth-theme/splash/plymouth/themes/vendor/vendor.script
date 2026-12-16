@@ -78,12 +78,15 @@ fun layout() {
     global.text_x = global.W / 2 - global.text_img.GetWidth() / 2;
     global.text_y = global.mark_y + global.mark_size + Math.Int(global.H * 0.03);
 
-    # Ubuntu Core logo bottom center (stock-theme position: y = 7/8 H).
+    # Ubuntu Core logo bottom center, lifted off the bottom edge by a
+    # 6%-of-height margin so it does not look glued to the screen bottom.
+    # Position the logo by its BOTTOM edge: uc_y = H - uc_h - margin.
     global.uc_w = Math.Int(global.W / 5);
     global.uc_img = uc_logo_raw.Scale(global.uc_w,
         Math.Int(global.uc_w * uc_logo_raw.GetHeight() / uc_logo_raw.GetWidth()));
     global.uc_x = global.W / 2 - global.uc_img.GetWidth() / 2;
-    global.uc_y = Math.Int(global.H * 7 / 8);
+    global.uc_margin = Math.Int(global.H * 0.06);
+    global.uc_y = global.H - global.uc_img.GetHeight() - global.uc_margin;
 
     # Message line just above the UC logo.
     global.msg_y = global.uc_y - Math.Int(global.H * 0.06);
