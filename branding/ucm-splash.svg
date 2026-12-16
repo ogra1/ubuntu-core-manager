@@ -1,0 +1,27 @@
+<svg width="800" height="400" viewBox="0 0 800 400" xmlns="http://www.w3.org/2000/svg">
+  <!-- Ubuntu Core Manager — gadget splash vendor-logo (Concept 1, variant C) -->
+  <!-- 800x400 (2:1), PURE BLACK #000000 background (matches Plymouth's black
+       screen so the image does not show as a lighter rectangle).
+       The ubuntu-core theme scales this to 2/3 screen width and pins its
+       BOTTOM edge to the vertical screen middle; on 16:9 the top ~15.6%
+       (canvas y < 62) is clipped off-screen. The lockup is pushed to the
+       BOTTOM of the allowed band (text baseline y=390) so it sits as low as
+       the stock theme permits — just above the screen midpoint, closest
+       possible to the spinner (which the theme draws at 3/4 H below us).
+       Layout (canvas y): mark center 222 (extent 128..316 at scale 1.2),
+       accent rule 338..341, text baseline 390 (cap ~360..390). -->
+  <rect width="800" height="400" fill="#000000"/>
+  <g transform="translate(400,222) scale(1.2)">
+    <line x1="0" y1="-36" x2="0" y2="-72" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <line x1="0" y1="36" x2="0" y2="72" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <line x1="-36" y1="0" x2="-72" y2="0" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <line x1="36" y1="0" x2="72" y2="0" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="0" cy="-72" r="10" fill="#e95420"/>
+    <circle cx="0" cy="72" r="10" fill="#e95420"/>
+    <circle cx="-72" cy="0" r="10" fill="#e95420"/>
+    <circle cx="72" cy="0" r="10" fill="#e95420"/>
+    <circle r="36" fill="#e95420"/>
+  </g>
+  <rect x="330" y="338" width="140" height="3" rx="1.5" fill="#e95420"/>
+  <text x="400" y="390" font-family="Ubuntu" font-size="30" font-weight="400" fill="#ffffff" text-anchor="middle">Ubuntu Core Manager</text>
+</svg>

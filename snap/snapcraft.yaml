@@ -29,6 +29,7 @@ license: Apache-2.0
 issues: https://github.com/ogra1/ubuntu-core-manager/issues
 source-code: https://github.com/ogra1/ubuntu-core-manager
 website: https://github.com/ogra1/ubuntu-core-manager
+icon: snap/gui/icon.png
 
 confinement: strict
 grade: stable

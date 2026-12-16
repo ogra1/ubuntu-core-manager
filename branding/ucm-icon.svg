@@ -1,0 +1,19 @@
+<svg width="256" height="256" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+  <!-- Ubuntu Core Manager — snap store icon (Concept 1: Control Center) -->
+  <!-- 256x256, full-bleed aubergine tile, orange hub with 4 connection nodes -->
+  <rect width="256" height="256" rx="48" fill="#262626"/>
+  <g transform="translate(128,128)">
+    <!-- connection spokes -->
+    <line x1="0" y1="-36" x2="0" y2="-72" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <line x1="0" y1="36" x2="0" y2="72" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <line x1="-36" y1="0" x2="-72" y2="0" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <line x1="36" y1="0" x2="72" y2="0" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>
+    <!-- endpoint nodes -->
+    <circle cx="0" cy="-72" r="10" fill="#e95420"/>
+    <circle cx="0" cy="72" r="10" fill="#e95420"/>
+    <circle cx="-72" cy="0" r="10" fill="#e95420"/>
+    <circle cx="72" cy="0" r="10" fill="#e95420"/>
+    <!-- central hub -->
+    <circle r="36" fill="#e95420"/>
+  </g>
+</svg>
