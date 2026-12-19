@@ -180,7 +180,14 @@ const state = {
     // change restarts the console) or 'password' (step 2 — created once, on
     // the settled layout). keymapLoaded resolves once (true, even on error —
     // the error path is a SKIP, never a block: the password stays settable).
-    setupStep: 'keymap',
+    // round KM part 2: the two-STEP first-boot flow. setupStep is 'keymap'
+    // (step 1 — the layout is applied BEFORE the password is typed; a real
+    // change restarts the console) or 'password' (step 2 — created once, on
+    // the settled layout). REMOTE (UCM_REMOTE=1): the browser has its own
+    // keyboard, so the device keymap step is skipped entirely — seed the step
+    // to 'password' at init so the FIRST paint is already correct (no flash of
+    // the keymap form before the boot handler runs).
+    setupStep: (typeof window !== 'undefined' && window.ucmRemote) ? 'password' : 'keymap',
     // round KM part 3: the "asked once" flag (main.js keymap.conf). True
     // once the user has gotten through the keyboard step; every later
     // first-boot entry then skips it (boot reads it; the layout step sets it).
@@ -265,6 +272,8 @@ function switchView(name) {
     if (loaders[name]) loaders[name]();
     // round I: a local-page view has NO loader — the <webview> is already in
     // the DOM (hidden views still render), so switching just reveals it.
+    // The embedded-page Reload control in the top bar follows the view.
+    updateTopbarLpReload();
 }
 
 function enterApp() {
@@ -281,6 +290,19 @@ function enterApp() {
     // the model; derive the set here, loadSnaps has a fetch fallback.
     state.systemNames = modelSystemNames(state.model);
     state.requiredNames = modelRequiredNames(state.model);
+    renderBrandHost();  // the rail's snapd/hostname line: correct from first paint
+    // ...but the cached state is EMPTY on a fresh load (a browser reload, a
+    // snap restart) — fetch snapd/system-info in the background so the line
+    // populates without visiting the Dashboard (the user's "did not get
+    // populated on initial page load" report). Best-effort: a failure leaves
+    // the em-dash, and the Dashboard loader (or a later retry) fills it in.
+    if (!state.snapd) {
+        core.system.info().then((info) => {
+            state.snapd = info.snapd || state.snapd;
+            state.host = info.host || state.host;
+            renderBrandHost();
+        }).catch(() => { /* the Dashboard loader retries */ });
+    }
     renderLocalPages(); // round I: first paint of the sidebar entries + <webview> views
     const fromHash = (location.hash || '').replace('#', '');
     switchView(isView(fromHash) ? fromHash : 'dashboard');
@@ -651,6 +673,19 @@ async function loadDashboard() {
         loadChanges();
     } catch (e) {
         toastErr(e);
+        // the brand line must not go stale/blank when the dashboard fetch
+        // fails (snapd restarting, socket busy): repaint from the cached
+        // state, and retry once shortly after (snapd may still be coming up).
+        renderBrandHost();
+        if (!state.snapd) {
+            setTimeout(() => {
+                core.system.info().then((info) => {
+                    state.snapd = info.snapd || state.snapd;
+                    state.host = info.host || state.host;
+                    renderBrandHost();
+                }).catch(() => { /* give up quietly */ });
+            }, 3000).unref?.();
+        }
     }
 }
 
@@ -670,6 +705,21 @@ async function loadChanges() {
     } catch { /* non-fatal */ }
 }
 
+// The rail's brand sub-line (under the logo): "snapd <version> · <hostname>".
+// It used to be written ONLY from renderDashboard — so it showed "—" until
+// the first Dashboard visit and any earlier write (or a re-render before the
+// first successful load) could leave it blank while browsing other views
+// (the user's "vanishes when I browse around" report). It is now a standalone
+// writer: enterApp() calls it at first paint (the cached state, if any) and
+// renderDashboard() refreshes it on every dashboard load — so it is correct
+// from the moment the shell appears, on every view, in kiosk AND remote.
+function renderBrandHost() {
+    const h = state.host || {};
+    const s = state.snapd || {};
+    const node = $('#brandHost');
+    if (node) node.textContent = s.version ? `snapd ${s.version} · ${h.hostname || ''}` : (h.hostname || '—');
+}
+
 function renderDashboard() {
     const h = state.host || {};
     const s = state.snapd || {};
@@ -678,7 +728,7 @@ function renderDashboard() {
     // rail under the logo (brandHost). Never reference the removed
     // #statSnapd/#statSnapdHint here: renderDashboard would throw and the
     // whole dashboard would render empty.
-    $('#brandHost').textContent = s.version ? `snapd ${s.version} · ${h.hostname || ''}` : (h.hostname || '—');
+    renderBrandHost();
     // Device model — model-assertion identity lives in the stat strip
     // (the snapd version was here; it stays visible in the rail under the
     // logo, and per user decision it is not dashboard-tier info). The
@@ -3818,6 +3868,90 @@ function lpValidUrl(url) {
     return LP_HOSTS.includes(host);
 }
 function lpValidName(name) { const n = String(name).trim(); return n.length >= 1 && n.length <= 40; }
+// REMOTE (UCM_REMOTE=1): turn a stored LOOPBACK local-page URL into the
+// app's REAL origin so the LAN browser loads it DIRECTLY (option B — direct
+// load), giving the iframe the app's true origin (window.location correct:
+// runtime-built API base URLs, absolute asset paths and href="/" navigation
+// all behave exactly as in the kiosk's <webview>). The stored URL is loopback
+// (http://localhost:8000 …); a LAN browser would resolve 'localhost' to ITS
+// OWN machine, so we swap the loopback host for the device's LAN host — the
+// same host the browser used to reach the UCM remote frontend
+// (window.location.hostname). Protocol/port/path/query/hash are preserved.
+// Non-loopback URLs (rejected server-side anyway) are returned unchanged.
+// Mirrors main.js lpDirectUrl (the canonical, integration-tested version).
+// REMOTE: the https check that forces the per-app proxy (a browser iframe can
+// never accept a self-signed cert — Pi-hole, LXD). Mirrors main.js
+// lpShouldProxy (the canonical, integration-tested version).
+function lpShouldProxy(url) {
+    if (typeof url !== 'string' || url === '') return false;
+    try { return new URL(url).protocol === 'https:'; } catch { return false; }
+}
+function lpRemoteSrc(url) {
+    if (typeof url !== 'string' || url === '') return url;
+    let u; try { u = new URL(url); } catch { return url; }
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!LP_HOSTS.includes(host)) return url;
+    const deviceHost = (typeof window !== 'undefined' && window.location) ? window.location.hostname : '';
+    if (!deviceHost) return url;
+    u.hostname = deviceHost;
+    return u.toString();
+}
+
+// REMOTE: the iframe src for a local page, given the daemon's verdicts for it
+// (the 'framed' + 'secure' flags from /lp-reach) and the per-app proxy port
+// the daemon bound for it (the 'proxyPort' field). Two cases route a page
+// through its per-app proxy (http://<device>:<proxyPort>/ — the app sits at
+// the ROOT of its own origin, so root-relative paths just work and each app
+// gets isolated storage):
+//   - framed === true: the app BLOCKS framing (X-Frame-Options / CSP
+//     frame-ancestors — ErsatzTV, Nextcloud, …); the proxy STRIPS those
+//     headers so the browser iframe will render it.
+//   - secure === true: the app is https with a SELF-SIGNED cert (Pi-hole,
+//     LXD). A browser iframe can NEVER accept one (the cert interstitial has
+//     no "proceed" any more), so the proxy terminates TLS itself and serves
+//     the iframe plain http — the cert never reaches the browser.
+// A page in NEITHER case is loaded DIRECTLY at its real origin (lpRemoteSrc)
+// so SPA apps keep window.location correct. 'framed' === null (not probed
+// yet) falls back to direct load — the common case. 'secure' is computed from
+// the URL and is never null, so https pages proxy from the very first paint.
+// lpIndex is the page's position in the localPages list.
+function lpFrameSrc(url, framed, lpIndex, proxyPort, secure) {
+    if (framed === true || secure === true) {
+        // the per-app port proxy: the app's own origin on the device. proxyPort
+        // is ALWAYS reported by the daemon (base + idx), so this is the target
+        // even before/independently of the bind state. (The old /lp/<n>/
+        // sub-path fallback is GONE — that route no longer exists; pointing a
+        // framed page at it would 404 'not found'.) If the port isn't actually
+        // bound, the iframe shows an honest connection error (or the
+        // reachable=false fallback card), never a confusing 'not found'.
+        const deviceHost = (typeof window !== 'undefined' && window.location) ? window.location.hostname : '';
+        if (deviceHost && proxyPort) {
+            // PRESERVE the URL's path/query/hash: the per-app proxy serves the
+            // app at the ROOT of its own origin, so a deep link like
+            // https://127.0.0.1:8081/admin/ (Pi-hole's dashboard — its root /
+            // is a 404) must land on the proxy's /admin/, not its root. The
+            // old hardcoded '/' dropped the path and showed the app's 404.
+            let path = '/';
+            try {
+                const u = new URL(url);
+                path = (u.pathname && u.pathname !== '/') ? (u.pathname + u.search + u.hash) : '/';
+            } catch { /* unparseable: root */ }
+            return 'http://' + deviceHost + ':' + proxyPort + path;
+        }
+        // no proxy port AND no device host: nothing sensible to load — leave
+        // the frame on its current (direct) src; the reachability probe + the
+        // fallback card handle the failure honestly.
+        return lpRemoteSrc(url);
+    }
+    return lpRemoteSrc(url);
+}
+
+// REMOTE: page names we've already toasted as unreachable. renderLocalPages
+// re-runs on every auth-status push (and at first paint), so without this the
+// same "Can't reach X" would fire once per re-render. We toast a name at most
+// once per OUTAGE EPISODE: it stays in the set while the page is down, and is
+// cleared when the page becomes reachable again (so a later outage re-toasts).
+const lpToastSeen = new Set();
 // render the sidebar local-page entries (the separator + the links) AND the
 // <webview> views (one per entry). Re-runs on every list change (the auth
 // payload push) and once at enterApp (the first paint).
@@ -3855,54 +3989,202 @@ function renderLocalPages() {
     const byId = {};
     main.querySelectorAll(':scope > .ucm-view[data-view^="lp-"]').forEach((v) => { byId[v.dataset.view] = v; v.remove(); });
     for (const e of pages) {
-        const wv = document.createElement('webview');
-        wv.setAttribute('src', e.url);
+        // REMOTE (UCM_REMOTE=1): the browser has no <webview> (an Electron-only
+        // custom element). Render an <iframe> pointed at the app's REAL origin
+        // (DIRECT load — option B): the loopback entry URL is rewritten to the
+        // device's LAN host (lpRemoteSrc), so the iframe gets the app's true
+        // origin and window.location is correct inside it — runtime-built API
+        // base URLs, absolute asset paths and href="/" navigation all behave
+        // exactly as in the kiosk's <webview>. (The earlier /lp/<n>/ sub-path
+        // proxy could not give SPA apps the exact local experience: the iframe
+        // origin was the proxy, not the app.) The index <n> is the position in
+        // the localPages list (e.id is 'lp-<n>').
+        const remote = !!window.ucmRemote;
+        const lpIndex = String(e.id).replace(/^lp-/, '');
+        // The iframe src starts as a DIRECT load (lpRemoteSrc) — the common
+        // case. If the daemon's probe later reports this page BLOCKS framing
+        // (framed === true), checkReach swaps it to the page's per-app proxy
+        // port (which strips the framing headers). An https page (secure) is
+        // proxied from the FIRST paint — lpFrameSrc computes it from the URL,
+        // no probe needed. guestSrc tracks the CURRENT src so the fallback
+        // URL + retry use the right one.
+        let guestSrc = remote ? lpFrameSrc(e.url, null, lpIndex, null, lpShouldProxy(e.url)) : e.url;
+        // load-lifecycle flags (the fallback + toast logic below drives them)
+        let lpFailed = false;
+        let lpToasted = false;   // fire the unreachable toast at most once per render
+        const wv = document.createElement(remote ? 'iframe' : 'webview');
+        wv.setAttribute('src', guestSrc);
         wv.setAttribute('class', 'ucm-webview');
-        // sandbox the guest (round I): no node, no host preload; the named
-        // partition keeps its cookies separate from the host page AND is the
-        // SCOPE the main-process self-signed-cert allowance applies to
-        // (round J, localPagesAllowSelfSignedCert) — the guest's TLS policy
-        // never leaks onto the kiosk's own contents.
-        wv.setAttribute('partition', 'ucm-local-pages');
+        if (!remote) {
+            // sandbox the guest (round I): no node, no host preload; the named
+            // partition keeps its cookies separate from the host page AND is the
+            // SCOPE the main-process self-signed-cert allowance applies to
+            // (round J, localPagesAllowSelfSignedCert) — the guest's TLS policy
+            // never leaks onto the kiosk's own contents.
+            wv.setAttribute('partition', 'ucm-local-pages');
+        } else {
+            // the iframe guest: sandbox it like the webview partition did (no
+            // same-origin, no top-navigation, no forms/plugins) so a compromised
+            // local page can't reach the console's origin.
+            wv.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+            wv.setAttribute('loading', 'lazy');
+        }
         const view = el('section', { class: 'ucm-view ucm-view--webview ucm-hidden', id: 'view-' + e.id, 'data-view': e.id });
         const wrap = el('div', { class: 'ucm-webview__wrap' });
         const fb = el('div', { class: 'ucm-webview__fallback ucm-hidden' },
             el('p', { class: 'ucm-webview__fb-title', text: 'Can\'t reach ' + e.name }),
-            el('p', { class: 'ucm-webview__fb-url mono', text: e.url }),
+            el('p', { class: 'ucm-webview__fb-url mono', text: guestSrc }),
             el('p', { class: 'ucm-webview__fb-hint', text: 'The page could not be loaded (the snap\'s web UI may be offline, the address changed, or its certificate was rejected).' }),
             el('button', { class: 'p-button ucm-webview__retry', type: 'button', text: 'Retry' }));
-        wrap.append(fb, wv);
-        view.append(wrap);
-        // The webview's load lifecycle -> the unreachable fallback. A refused
-        // connection fires did-fail-load (the real error) and, in Electron/Chromium,
-        // a did-finish-load for the internal error page right after — so a plain
-        // did-finish-load would hide the fallback immediately. Track whether the
-        // current load attempt FAILED: reset on each start, set on a genuine
-        // failure, and hide the fallback ONLY on a finish whose attempt didn't fail
-        // (i.e. a real page loaded, e.g. after a successful Retry).
-        let lpFailed = false;
-        wv.addEventListener('did-start-loading', () => { lpFailed = false; });
-        wv.addEventListener('did-fail-load', (ev) => {
-            // ev.errorCode -3 = ERR_ABORTED (a navigation was replaced) — not a real
-            // failure; only surface the fallback for a genuine load error.
-            if (ev.errorCode === -3) return;
-            lpFailed = true;
-            fb.classList.remove('ucm-hidden');
-            wv.classList.add('ucm-webview--down');
-        });
-        wv.addEventListener('did-finish-load', () => {
-            if (lpFailed) return; // the "finished" load was a failed attempt's error page
+        // The reload action, shared by the Reload button below and the
+        // fallback's Retry: an iframe has no reload(); re-assign src (with a
+        // cache-buster so a cached error page doesn't stick), then re-check
+        // reachability (the daemon's probe cache may have refreshed).
+        const lpReload = () => {
+            lpFailed = false;
+            lpToasted = false;
             fb.classList.add('ucm-hidden');
             wv.classList.remove('ucm-webview--down');
-        });
+            wv.setAttribute('src', guestSrc + (guestSrc.includes('?') ? '&' : '?') + 'r=' + Date.now());
+            setTimeout(() => {
+                fetch('/lp-reach', { cache: 'no-store' }).then((r) => r.json()).then((d) => {
+                    const mine = (d.pages || [])[Number(lpIndex)];
+                    if (mine && mine.reachable === false) {
+                        fb.classList.remove('ucm-hidden');
+                        wv.classList.add('ucm-webview--down');
+                    }
+                }).catch(() => {});
+            }, 1200);
+        };
+        // the topbar Reload control (remote) drives THIS page's reload — it is
+        // registered on the view element so the shared topbar handler can find
+        // it without closing over a stale list. (The kiosk path never reads
+        // it; the topbar button is remote-only.)
+        if (remote) view.__ucmLpReload = lpReload;
+        // REMOTE: the explicit Reload control for the embedded page lives in
+        // the TOP BAR (next to the clock — updateTopbarLpReload), not floating
+        // over the guest: the old floating button overlaid page content and
+        // was "in the way on most pages". The kiosk's <webview> keeps its own
+        // lifecycle (did-fail-load etc.) and gets no button.
+        wrap.append(fb, wv);
+        view.append(wrap);
+        // The guest's load lifecycle -> the unreachable fallback.
+        //
+        // KIOSK (<webview>): a refused connection fires did-fail-load (the real
+        // error) and, in Electron/Chromium, a did-finish-load for the internal
+        // error page right after — so a plain did-finish-load would hide the
+        // fallback immediately. Track whether the current load attempt FAILED:
+        // reset on each start, set on a genuine failure, and hide the fallback
+        // ONLY on a finish whose attempt didn't fail.
+        //
+        // REMOTE (<iframe>, direct load): the iframe fires 'load' even for a DEAD
+        // port (the browser renders its own connection-refused page inside the
+        // frame) and the frame is cross-origin, so the renderer CANNOT inspect it
+        // to tell "down" from "up" — an iframe 'error' event is not a reliable
+        // signal. So unreachability is detected SERVER-SIDE: the daemon probes
+        // each loopback target and exposes the result at /lp-reach (same-origin).
+        // We poll that and drive the fallback + a friendly toast from it. An app
+        // that is UP but rejects the LAN origin (a configured canonical origin /
+        // CSRF check) renders ITS OWN error page inside the frame — we surface
+        // nothing tech-heavy in the console (the app explaining itself in its own
+        // words is fine); the toast is only for a genuinely unreachable page.
+        if (remote) {
+            // Poll the server-side reachability for THIS page and reflect it in
+            // the fallback + toast. 'reachable' is true/false, or null while the
+            // daemon hasn't probed yet (we then leave the frame alone — no false
+            // alarm). The iframe stays mounted either way (a down page shows the
+            // browser's own error page behind the fallback; an up page renders).
+            const checkReach = () => {
+                fetch('/lp-reach', { cache: 'no-store' }).then((r) => r.json()).then((d) => {
+                    const mine = (d.pages || [])[Number(lpIndex)];
+                    if (!mine) return;
+                    // ROUTING VERDICT: if the daemon says this page BLOCKS
+                    // framing (framed) OR is https with a self-signed cert
+                    // (secure), and we are still on the direct src, switch the
+                    // iframe to the page's per-app proxy port (which strips the
+                    // framing headers / terminates TLS). Done once per page;
+                    // the proxy src is stable. proxyPort is always reported
+                    // (base + idx); proxyReady says whether it actually bound
+                    // (if not, the iframe shows an honest connection error,
+                    // not 'not found').
+                    if (mine.framed === true || mine.secure === true) {
+                        const proxySrc = lpFrameSrc(e.url, true, lpIndex, mine.proxyPort, mine.secure);
+                        if (guestSrc !== proxySrc) {
+                            guestSrc = proxySrc;
+                            wv.setAttribute('src', proxySrc);
+                            const urlEl = fb.querySelector('.ucm-webview__fb-url');
+                            if (urlEl) urlEl.textContent = proxySrc;
+                        }
+                    }
+                    if (mine.reachable === false) {
+                        lpFailed = true;
+                        fb.classList.remove('ucm-hidden');
+                        wv.classList.add('ucm-webview--down');
+                        if (!lpToasted && !lpToastSeen.has(e.name)) {
+                            lpToasted = true;
+                            lpToastSeen.add(e.name);
+                            toast('negative', 'Can\'t reach ' + e.name,
+                                'The page could not be loaded — is the app running?');
+                        }
+                    } else if (mine.reachable === true) {
+                        lpFailed = false;
+                        lpToastSeen.delete(e.name); // a later outage may re-toast
+                        fb.classList.add('ucm-hidden');
+                        wv.classList.remove('ucm-webview--down');
+                    }
+                    // null (not probed yet): leave the frame as-is.
+                }).catch(() => { /* the probe endpoint is best-effort */ });
+            };
+            checkReach();
+            // a genuine iframe 'error' (rare, but e.g. a refused DNS) still counts
+            wv.addEventListener('error', () => {
+                lpFailed = true;
+                fb.classList.remove('ucm-hidden');
+                wv.classList.add('ucm-webview--down');
+            });
+        } else {
+            wv.addEventListener('did-start-loading', () => { lpFailed = false; });
+            wv.addEventListener('did-fail-load', (ev) => {
+                // ev.errorCode -3 = ERR_ABORTED (a navigation was replaced) — not a real
+                // failure; only surface the fallback for a genuine load error.
+                if (ev.errorCode === -3) return;
+                lpFailed = true;
+                fb.classList.remove('ucm-hidden');
+                wv.classList.add('ucm-webview--down');
+            });
+            wv.addEventListener('did-finish-load', () => {
+                if (lpFailed) return; // the "finished" load was a failed attempt's error page
+                fb.classList.add('ucm-hidden');
+                wv.classList.remove('ucm-webview--down');
+            });
+        }
         fb.querySelector('.ucm-webview__retry').addEventListener('click', () => {
-            fb.classList.add('ucm-hidden');
-            try { wv.reload(); } catch (_) { try { wv.loadURL(e.url); } catch (__) {} }
+            if (remote) {
+                lpReload();
+            } else {
+                fb.classList.add('ucm-hidden');
+                try { wv.reload(); } catch (_) { try { wv.loadURL(e.url); } catch (__) {} }
+            }
         });
         main.insertBefore(view, settingsView);
     }
     // keep the Settings card's entry list in sync with the sidebar + views.
     renderLocalPagesCard();
+    // REMOTE: the topbar Reload control acts on the CURRENTLY VISIBLE local
+    // page (the topbar is shared chrome; the view is the target). Registered
+    // here because renderLocalPages owns the iframe + its fallback state;
+    // updateTopbarLpReload (called by switchView) decides visibility.
+    // (window.ucmRemote — NOT the per-entry `remote` const, which is scoped
+    // to the loop above.)
+    if (window.ucmRemote) {
+        setTopbarLpReload((viewId) => {
+            const p = (state.localPages || []).find((e) => e && e.id === viewId);
+            if (!p) return;
+            const view = document.getElementById('view-' + p.id);
+            const fn = view && view.__ucmLpReload;
+            if (typeof fn === 'function') fn();
+        });
+    }
 }
 // clear the local-pages form errors + fields (used by add/cancel/save).
 function lpResetForm() {
@@ -4062,6 +4344,43 @@ function startTopbarClock() {
     if (__clockTimer) return;
     updateTopbarClock();
     __clockTimer = setInterval(updateTopbarClock, 1000);
+}
+
+/* --------------------- topbar: embedded-page Reload ----------------------
+ * The per-page Reload control for REMOTE embedded local pages. It lives in
+ * the top bar, right of the clock (the user's ask: the old floating button
+ * overlaying the guest was "in the way on most pages"). The topbar is the
+ * permanent chrome, so the control is visible on EVERY view — including the
+ * embedded pages, where it reloads ONLY the guest iframe (the browser's own
+ * reload would refresh the whole console). Standard views get no button; the
+ * kiosk (<webview>) keeps its own lifecycle and gets none either.
+ *
+ * The reload action itself is registered by renderLocalPages (which owns the
+ * iframe + its fallback state) via setTopbarLpReload; switching views or
+ * re-rendering the list updates the visibility. */
+let __topbarLpReloadFn = null;
+function setTopbarLpReload(fn) {
+    __topbarLpReloadFn = fn || null;
+    updateTopbarLpReload();
+}
+function updateTopbarLpReload() {
+    const btn = $('#topbarLpReload');
+    if (!btn) return;
+    const isLp = /^lp-\d+$/.test(state.view || '');
+    const show = !!window.ucmRemote && isLp && !!__topbarLpReloadFn;
+    // BOTH the class AND the hidden attribute: the markup ships hidden (no
+    // flash before the first switchView), and .ucm-hidden alone would leave
+    // the attribute in place — the button would stay unclickable.
+    btn.classList.toggle('ucm-hidden', !show);
+    btn.hidden = !show;
+    if (show) {
+        const name = (state.localPages || []).find((e) => e && e.id === state.view);
+        const label = 'Reload ' + ((name && name.name) || 'the embedded page');
+        btn.setAttribute('aria-label', label);
+        btn.setAttribute('data-tooltip', label);
+        const msg = btn.querySelector('.p-tooltip__message');
+        if (msg) msg.textContent = label;
+    }
 }
 async function loadSystem() {
     // Refresh schedule (core config; the shape-robust read lives in main.js).
@@ -5551,6 +5870,18 @@ function wire() {
         doLogin($('#loginPassword').value);
     });
     $('#lockBtn').addEventListener('click', doLock);
+    // the embedded-page Reload control (remote mode): acts on the CURRENTLY
+    // VISIBLE local page via the registered action (setTopbarLpReload).
+    const topbarLp = $('#topbarLpReload');
+    if (topbarLp) topbarLp.addEventListener('click', (event) => {
+        if (typeof __topbarLpReloadFn === 'function') __topbarLpReloadFn(state.view);
+        // A mouse click leaves the button FOCUSED — Vanilla shows the tooltip
+        // on :focus as well as :hover, so it would persist on screen after the
+        // click (the user's report). Drop focus on POINTER clicks only
+        // (detail > 0); keyboard activation (detail === 0, e.g. Enter/Space)
+        // keeps focus so the tooltip + focus ring stay for keyboard users.
+        if (event && event.detail > 0 && typeof topbarLp.blur === 'function') topbarLp.blur();
+    });
 
     // nav
     $$('.ucm-side .p-side-navigation__link').forEach((a) => {
@@ -5707,12 +6038,32 @@ document.addEventListener('DOMContentLoaded', async () => {
         applyAuthPayload(await core.auth.status());
         if (state.authenticated) enterApp();
         else {
-            showGate();
             // round KM: first boot (no local password yet) — load the
             // keyboard layouts so the picker is the first control. A real
             // frame restart RE-OPENS the app (this branch again), by which
             // point the applied layout is read back and the step is settled.
-            if (!state.initialized) loadSetupKeymap();
+            //
+            // REMOTE (UCM_REMOTE=1, window.ucmRemote set synchronously by
+            // remote-bridge.js): SKIP the keymap step entirely and go straight
+            // to the password. The browser client has its OWN keyboard/OS
+            // layout — the device's ubuntu-frame keymap is irrelevant to what
+            // the browser sends, and a remote keymap pick that triggers a real
+            // write would RESTART the console (killing the kiosk + dropping the
+            // remote session mid-setup). The keymaps:* channels are not even
+            // registered server-side in remote mode, so loadSetupKeymap() would
+            // only ever hit its error path; jumping to the password directly is
+            // both correct and avoids the dead-end empty picker.
+            //
+            // The step is settled BEFORE showGate() reveals the setup view, so
+            // the first paint is already on the password step (no flash of the
+            // keymap form — state.setupStep is also seeded to 'password' at
+            // init for the same reason).
+            if (!state.initialized && window.ucmRemote) {
+                state.keymapLoaded = true;
+                updateSetupStep('password');
+            }
+            showGate();
+            if (!state.initialized && !window.ucmRemote) loadSetupKeymap();
         }
     } catch {
         showGate();

@@ -1090,7 +1090,14 @@ grey: .p-button--negative:disabled out-specifies the modal-scoped tint.) */
    horizontal padding + right margin so five icons sit tight in the Actions
    cell. (position:relative is already set by .p-tooltip--top-right.) */
 .ucm-iconbtn { padding-left: 0; padding-right: 0; margin-right: 0; }
-.ucm-iconbtn .p-tooltip__message { display: none; }
+/* Hide the tooltip message EXCEPT on hover/focus. The hide rule must NOT
+   outrank Vanilla's own show rule
+   (.p-tooltip--top-right:hover > .p-tooltip__message:first-of-type, 0,1,1) —
+   a bare `.ucm-iconbtn .p-tooltip__message` (0,2,0) beats it and the tooltip
+   never appears (the topbar Reload bug). Match Vanilla's selector shape and
+   negate the hover/focus states so the two cancel at equal specificity and
+   source order decides: hidden at rest, shown on hover/focus. */
+.ucm-iconbtn:not(:hover):not(:focus) > .p-tooltip__message:first-of-type { display: none; }
 
 
 /* session countdown chip */
@@ -1255,7 +1262,7 @@ grey: .p-button--negative:disabled out-specifies the modal-scoped tint.) */
 .ucm-conf-form__row .ucm-conf-form__keygroup { flex: 1 1 0; min-width: 0; margin-bottom: 0; }
 .ucm-conf-form__row .ucm-conf-form__valgroup { flex: 1.3 1 0; min-width: 0; margin-bottom: 0; }
 .ucm-conf-form__iconbtn { display: inline-flex; align-items: center; justify-content: center; height: 1.9rem; width: 1.9rem; flex: 0 0 auto; padding: 0; margin-left: .5rem; }
-.ucm-conf-form__iconbtn .p-tooltip__message { display: none; }
+.ucm-conf-form__iconbtn:not(:hover):not(:focus) > .p-tooltip__message:first-of-type { display: none; }
 /* multiline mode: the textarea replaces the input in the same flex row */
 .ucm-conf-form__valrow { display: flex; align-items: center; width: 100%; }
 .ucm-conf-form__valholder { flex: 1 1 auto; min-width: 0; display: flex; }
@@ -1668,6 +1675,53 @@ button.is-disabled { pointer-events: none; opacity: .6; }
     background: var(--ucm-grey-50);
 }
 .ucm-webview__wrap { position: relative; flex: 1 1 auto; min-height: 0; }
+/* the per-page Reload control (remote mode) lives in the TOP BAR, right of
+   the clock (the old floating-over-the-guest button overlaid page content —
+   the user's "in the way on most pages" report). The topbar is permanent
+   chrome, so the control is visible on every view; updateTopbarLpReload()
+   shows it ONLY for the embedded local pages (lp-* views), remote mode. */
+.ucm-topbar__lpreload {
+    margin: 0;
+    padding: .3rem .45rem;
+    /* the topbar is a flex row with align-items:center; a bare line-height:1
+       on the button shifts the icon UP relative to the clock/title (the same
+       Vanilla button vertical-alignment quirk as the row actions). The clock
+       is nudged top:4px (round T-fix10, the VM-calibrated caption centring) —
+       the button's circle must sit ON that same optical line, so it gets the
+       SAME +4px nudge (the user: "its circle should be aligned with the
+       mid-dot that separates clock and caption"). */
+    line-height: normal;
+    position: relative;
+    top: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+/* The tooltip is Vanilla's own behaviour: hidden at rest via the
+   .ucm-iconbtn rule above, shown on hover/focus by Vanilla's
+   :hover/:focus rule. POSITION: the topbar is sticky at the very top of the
+   viewport, so a top-anchored tooltip (p-tooltip--top-right) renders ABOVE
+   the button — off-screen, invisible (the user's "tooltip completely gone").
+   This button therefore uses the BOTTOM variant (p-tooltip--btm-center on
+   the element): the message drops BELOW the button, into the page, where it
+   is visible. The button keeps position:relative as the anchor. */
+.ucm-topbar__lpreload.p-tooltip--btm-center > .p-tooltip__message {
+    left: 50%;
+    right: auto;
+    top: 100%;
+    bottom: auto;
+    transform: translateX(-50%) translateY(6px);
+}
+.ucm-topbar__lpreload.p-tooltip--btm-center > .p-tooltip__message::before {
+    top: -.5rem;
+    bottom: auto;
+    left: 50%;
+    right: auto;
+    margin-left: -.5rem;
+    border-top: 0;
+    border-bottom: .5rem solid var(--vf-color-background-alt);
+}
+.is-dark .ucm-topbar__lpreload .p-icon--refresh { filter: brightness(0) invert(1); }
 .ucm-webview {
     position: absolute; inset: 0;
     width: 100%; height: 100%;
@@ -1681,6 +1735,7 @@ button.is-disabled { pointer-events: none; opacity: .6; }
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: .4rem; text-align: center; padding: 2rem;
     background: var(--ucm-grey-50); color: #3b3b3b;
+    z-index: 3; /* above the floating Reload button (z-index 2) */
 }
 .ucm-webview__fb-title { font-size: 1.15rem; font-weight: 550; margin: 0; }
 .ucm-webview__fb-url { font-size: .85rem; margin: 0; color: #555; word-break: break-all; }

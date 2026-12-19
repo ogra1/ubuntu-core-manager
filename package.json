@@ -12,7 +12,8 @@
   "license": "GPL-3.0",
   "dependencies": {
     "dbus-next": "^0.10.2",
-    "electron": "^31.0.0"
+    "electron": "^31.0.0",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "puppeteer": "^22.15.0"

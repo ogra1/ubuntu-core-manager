@@ -67,6 +67,33 @@ apps:
       GTK_USE_PORTAL: 0
       GDK_GL: gles
 
+  # The HEADLESS remote frontend (UCM_REMOTE=1): serves the same ui/ over HTTP
+  # + a websocket to a LAN browser. NO command-chain (the kiosk's wayland-launch
+  # waits for a Wayland socket that a headless image does not have — it would
+  # hang forever), NO gpu extension, NO display plugs (opengl/wayland) and NO
+  # mesa/GL env — so this app starts on an image WITHOUT ubuntu-frame or the
+  # mesa stack (the ~1GB saving). It keeps only the management plugs the remote
+  # features actually use (snapd UDS, network, journal, power, time, netplan).
+  manager-remote:
+    command: bin/launcher-remote
+    daemon: simple
+    plugs:
+      - log-observe
+      - mount-observe
+      - network
+      - network-bind
+      - network-control
+      - network-setup-control
+      - process-control
+      - shutdown
+      - snapd-control
+      - system-observe
+      - time-control
+      - timeserver-control
+    environment:
+      UCM_REMOTE: "1"
+      XDG_DATA_HOME: $SNAP_USER_DATA
+
 environment:
   # Other, generally useful environment settings...
   # XDG config
@@ -134,14 +161,15 @@ parts:
       rm -rf node_modules test snap package-lock.json build/css/*.css.map
       mkdir -p "$CRAFT_PART_INSTALL/app" "$CRAFT_PART_INSTALL/bin"
       cp -r main.js preload.js package.json ui build "$CRAFT_PART_INSTALL/app/"
-      # Ship the runtime D-Bus dependency (main.js lazy-requires dbus-next for
-      # the timeserver-control interface). Install ONLY that package (production,
-      # no dev/electron) into a scratch project and copy the resulting
-      # node_modules tree into the app dir, so it resolves under $SNAP/app.
+      # Ship the runtime deps (main.js lazy-requires dbus-next for the
+      # timeserver-control interface, and ws for the UCM_REMOTE=1 browser
+      # frontend). Install ONLY the production packages (no dev/electron)
+      # into a scratch project and copy the resulting node_modules tree into
+      # the app dir, so it resolves under $SNAP/app.
       SCRATCH=$(mktemp -d)
       cd "$SCRATCH"
       npm init -y >/dev/null
-      npm install --omit=dev --no-audit --no-fund "dbus-next@^0.10.2"
+      npm install --omit=dev --no-audit --no-fund "dbus-next@^0.10.2" "ws@^8.18.0"
       mkdir -p "$CRAFT_PART_INSTALL/app/node_modules"
       cp -a node_modules/. "$CRAFT_PART_INSTALL/app/node_modules/"
       rm -rf "$SCRATCH"
@@ -172,8 +200,46 @@ parts:
            "$SNAP"/app/main.js
       LAUNCHER
       chmod +x "$CRAFT_PART_INSTALL/bin/launcher"
+      # The HEADLESS remote launcher (manager-remote app). NO Wayland/ozone/GL
+      # flags — remote mode creates no window, so there is no display to attach
+      # to and no GPU stack to initialise. UCM_REMOTE=1 is already set by the
+      # app's environment; this script just execs Electron on main.js (which
+      # branches to initRemote()). --no-sandbox is still required under strict
+      # confinement (no user namespaces); --user-data-dir keeps Chromium's
+      # writable profile in $SNAP_COMMON (the snap home is read-only).
+      cat > "$CRAFT_PART_INSTALL/bin/launcher-remote" <<'LAUNCHER_REMOTE'
+      #!/bin/sh
+      # Headless remote frontend: the Electron binary runs as PLAIN NODE via
+      # ELECTRON_RUN_AS_NODE=1 (no GUI/Chromium init — initRemote() uses zero
+      # Electron APIs, only http/fs/path/ws + the module-level snapd/auth
+      # logic). This reuses the Electron binary the kiosk already ships — one
+      # runtime, one package, no second nodejs runtime.
+      #
+      # The gpu extension's cleanup strips the X11/gbm/drm/xcb libs from the
+      # prime's usr/lib/ — they are provided at runtime by the mesa-2404 content
+      # snap, mounted at $SNAP/gpu-2404/ (snapd pulls it for the snap-wide
+      # gpu-2404 plug, so it is present regardless of which app runs). The
+      # remote app points LD_LIBRARY_PATH at that content snap's lib dir — the
+      # SAME mechanism the kiosk's gpu wrapper uses — instead of duplicating the
+      # libs into a private dir. No copy loop, no cleanup fight, one source of
+      # truth for the graphics libs.
+      #
+      # The content snap layout is the standard multiarch one; try usr/lib first
+      # then lib as a fallback (verify on-device: ls $SNAP/gpu-2404/usr/lib/*/libX11*).
+      for d in "$SNAP/gpu-2404/usr/lib/x86_64-linux-gnu" \
+               "$SNAP/gpu-2404/lib/x86_64-linux-gnu" \
+               "$SNAP/gpu-2404/usr/lib/aarch64-linux-gnu" \
+               "$SNAP/gpu-2404/lib/aarch64-linux-gnu"; do
+        if [ -d "$d" ]; then
+          export LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          break
+        fi
+      done
+      exec env ELECTRON_RUN_AS_NODE=1 "$SNAP"/electron/electron "$SNAP"/app/main.js
+      LAUNCHER_REMOTE
+      chmod +x "$CRAFT_PART_INSTALL/bin/launcher-remote"
     stage-packages:
-      - iw 
+      - iw
 
   electron:
     plugin: nil

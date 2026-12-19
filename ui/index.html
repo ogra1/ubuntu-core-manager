@@ -184,6 +184,19 @@
                  was removed after bug-3: the pref/IPC/interval machinery is
                  gone, the clock is always shown and updated every second). -->
             <span class="ucm-clock" id="topbarClock"></span>
+            <!-- REMOTE (UCM_REMOTE=1) only: the Reload control for the CURRENTLY
+                 EMBEDDED local page (right of the clock — the user's ask; the
+                 old floating button overlaid page content). Hidden on every
+                 other view and in the kiosk; updateTopbarLpReload() in app.js
+                 drives its visibility + label. -->
+            <button type="button" id="topbarLpReload"
+                    class="p-button--base p-button ucm-iconbtn ucm-topbar__lpreload p-tooltip--btm-center ucm-hidden"
+                    aria-label="Reload the embedded page"
+                    data-tooltip="Reload the embedded page"
+                    hidden>
+                <i class="p-icon--refresh"></i>
+                <span class="p-tooltip__message">Reload the embedded page</span>
+            </button>
             <span class="ucm-session-chip" id="sessionChip" title="Console locks after 15 minutes without activity">
                 <i class="p-icon--clock"></i><span id="sessionChipText">active</span>
             </span>

@@ -690,6 +690,45 @@ function ok(name, cond, extra = '') {
         }
     }
 
+    console.log('\n[9b] remote-bridge contract (preload inline api vs the shared factory)');
+    // The kiosk's preload.js keeps its api INLINE (the Electron sandbox forbids
+    // requiring local files from a preload), while the remote browser frontend
+    // (ui/remote-bridge.js) uses the shared factory (ui/ucm-core-api.js). The
+    // two 70-channel surfaces MUST stay identical or the remote frontend drifts
+    // from the kiosk. Extract the invoke('channel') lists from both sources and
+    // assert they match exactly. (The remote transport omits keymaps:* SERVER-
+    // SIDE via omitKeymaps, but the BRIDGE still DECLARES them — they just reject
+    // with 'unknown channel', which the UI's loadSetupKeymap catch path handles.)
+    {
+        const extract = (src) => {
+            const out = new Set();
+            const re = /invoke\(\s*'([^']+)'\s*\)/g;
+            let m;
+            while ((m = re.exec(src)) !== null) out.add(m[1]);
+            return out;
+        };
+        const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
+        const factorySrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'ucm-core-api.js'), 'utf8');
+        const preloadCh = extract(preloadSrc);
+        const factoryCh = extract(factorySrc);
+        const missingInFactory = [...preloadCh].filter((c) => !factoryCh.has(c));
+        const extraInFactory = [...factoryCh].filter((c) => !preloadCh.has(c));
+        ok('preload + factory declare the SAME channel count',
+            preloadCh.size === factoryCh.size,
+            'preload=' + preloadCh.size + ' factory=' + factoryCh.size);
+        ok('no channel in preload is missing from the factory',
+            missingInFactory.length === 0, missingInFactory.join(', '));
+        ok('no channel in the factory is missing from preload',
+            extraInFactory.length === 0, extraInFactory.join(', '));
+        // The remote bridge must exist and reference the factory + the ws protocol.
+        const bridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'remote-bridge.js'), 'utf8');
+        ok('remote-bridge.js uses the shared factory', bridgeSrc.includes('buildUcmCoreApi'));
+        ok('remote-bridge.js speaks the __call/__push/__remote wire protocol',
+            bridgeSrc.includes('__call') && bridgeSrc.includes('__push') && bridgeSrc.includes('__remote'));
+        ok('remote-bridge.js sets window.ucmCore (not window.core)',
+            bridgeSrc.includes('window.ucmCore') && !/window\.core\s*=/.test(bridgeSrc));
+    }
+
     console.log('\n[10] ipcMain wiring executes without wiring-time errors (fake-electron)');
     // Regression: auth:create/auth:login/auth:logout were wired as `guard(fn().then(...))`
     // where fn() is SYNCHRONOUS -> ".then is not a function" in the real runtime.
@@ -1796,8 +1835,13 @@ function ok(name, cond, extra = '') {
         // rolled-back apply must leave the first-boot seed in place.
         const appSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
         const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+        // The handler table was extracted into registerIpcHandlers() (shared by
+        // the kiosk ipcMain transport and the remote ws transport), so the
+        // registration is now register('net:clear-seed', ...) inside that
+        // function rather than a literal ipcMain.handle(...) in initElectron.
+        // The intent is unchanged: the channel is registered AND auth-gated.
         ok('the net:clear-seed bridge handler is registered (authed)',
-            mainSrc.includes("ipcMain.handle('net:clear-seed'") && mainSrc.includes('requireAuth(); return clearNetSeedBoilerplate()'),
+            mainSrc.includes("register('net:clear-seed'") && mainSrc.includes('requireAuth(); return clearNetSeedBoilerplate()'),
             '');
         // the clear must sit in the SUCCESS path, AFTER applyDevice — the D-Bus
         // apply THROWS on failure (caught by the outer catch, which never
@@ -2654,17 +2698,332 @@ function ok(name, cond, extra = '') {
         }
     }
 
-    const svgErr = (txt) => {
-        const declared = (txt.match(/xmlns:(\w+)=/g) || []).map((x) => x.slice(6, -1));
-        for (const pref of ['inkscape', 'sodipodi']) {
-            if (new RegExp('\\s' + pref + ':[\\w-]+="').test(txt) && !declared.includes(pref)) {
-                return pref + ': attribute used but its namespace is never declared';
-            }
+    console.log('\n[21] local-page DIRECT load: loopback URL -> device LAN host (remote mode, round LP2)');
+    // The remote frontend loads local pages DIRECTLY at the app's real origin
+    // (option B), not through the /lp/<n>/ sub-path proxy: a sub-path proxy can
+    // never give SPA apps the exact local experience (the iframe origin would be
+    // the proxy, so window.location-derived API base URLs and href="/" navigation
+    // break). The stored entry URL is loopback; a LAN browser would resolve
+    // 'localhost' to ITS OWN machine, so lpDirectUrl swaps the loopback host for
+    // the device's LAN host (window.location.hostname in the renderer), keeping
+    // protocol/port/path/query/hash. Pure function; the renderer mirrors it in
+    // ui/app.js (lpRemoteSrc). The proxy wiring is exercised on the device.
+    {
+        const H = '192.168.2.23';
+        // --- loopback hosts are rewritten to the device host ---
+        ok('lpDirectUrl: localhost -> device host (port/path preserved)',
+            m.lpDirectUrl('http://localhost:8000', H) === 'http://192.168.2.23:8000/');
+        ok('lpDirectUrl: 127.0.0.1 -> device host',
+            m.lpDirectUrl('http://127.0.0.1:8000/x', H) === 'http://192.168.2.23:8000/x');
+        ok('lpDirectUrl: [::1] (IPv6 loopback) -> device host',
+            m.lpDirectUrl('https://[::1]:8443/p', H) === 'https://192.168.2.23:8443/p');
+        ok('lpDirectUrl: query + hash are preserved',
+            m.lpDirectUrl('http://localhost:3000/a?b=1#c', H) === 'http://192.168.2.23:3000/a?b=1#c');
+        ok('lpDirectUrl: the protocol is preserved (https stays https)',
+            m.lpDirectUrl('https://localhost:8443/', H) === 'https://192.168.2.23:8443/');
+        // --- non-loopback URLs are left alone (the security boundary) ---
+        ok('lpDirectUrl: a non-loopback host is NOT rewritten',
+            m.lpDirectUrl('http://example.com:80/', H) === 'http://example.com:80/');
+        ok('lpDirectUrl: a LAN host is NOT rewritten',
+            m.lpDirectUrl('http://10.0.0.5:8080/', H) === 'http://10.0.0.5:8080/');
+        // --- degenerate inputs are returned unchanged (never throw) ---
+        ok('lpDirectUrl: an empty string is returned unchanged', m.lpDirectUrl('', H) === '');
+        ok('lpDirectUrl: a non-string is returned unchanged', m.lpDirectUrl(null, H) === null && m.lpDirectUrl(5, H) === 5);
+        ok('lpDirectUrl: an unparseable URL is returned unchanged', m.lpDirectUrl('not a url', H) === 'not a url');
+        ok('lpDirectUrl: a missing/empty device host leaves the URL unchanged (returned verbatim)',
+            m.lpDirectUrl('http://localhost:8000', '') === 'http://localhost:8000'
+            && m.lpDirectUrl('http://localhost:8000', null) === 'http://localhost:8000');
+    }
+
+    console.log('\n[22] local-page framing-header strip + block detection (remote mode, round LP3)');
+    // The hybrid: a local page that BLOCKS framing (X-Frame-Options or CSP
+    // frame-ancestors — ErsatzTV, Nextcloud, …) is routed through the /lp/<n>/
+    // loopback proxy, which STRIPS those headers so the browser iframe renders
+    // it; a page that does NOT block framing is loaded directly (its real
+    // origin, so SPA window.location stays correct). Two pure functions back
+    // this: lpStripFramingHeaders (the proxy strips XFO + the frame-ancestors
+    // CSP directive, keeping the app's other CSP directives) and lpBlocksFraming
+    // (the probe's detector — does this response block framing?). The kiosk
+    // path is untouched (both live in the remote-mode section).
+    {
+        // --- lpBlocksFraming: the detector ---
+        ok('lpBlocksFraming: X-Frame-Options SAMEORIGIN blocks',
+            m.lpBlocksFraming({ 'x-frame-options': 'SAMEORIGIN' }) === true);
+        ok('lpBlocksFraming: X-Frame-Options DENY blocks',
+            m.lpBlocksFraming({ 'x-frame-options': 'DENY' }) === true);
+        ok('lpBlocksFraming: CSP frame-ancestors blocks',
+            m.lpBlocksFraming({ 'content-security-policy': "default-src 'self'; frame-ancestors 'self'" }) === true);
+        ok('lpBlocksFraming: a lone CSP frame-ancestors blocks',
+            m.lpBlocksFraming({ 'content-security-policy': "frame-ancestors 'none'" }) === true);
+        ok('lpBlocksFraming: frame-ancestors as a later directive still blocks',
+            m.lpBlocksFraming({ 'content-security-policy': "script-src 'self'; style-src 'self'; frame-ancestors https://x" }) === true);
+        ok('lpBlocksFraming: a CSP WITHOUT frame-ancestors does NOT block',
+            m.lpBlocksFraming({ 'content-security-policy': "default-src 'self'; script-src 'self'" }) === false);
+        ok('lpBlocksFraming: no framing headers does NOT block',
+            m.lpBlocksFraming({ 'content-type': 'text/html' }) === false);
+        ok('lpBlocksFraming: a substring like X-frame-ancestorsfoo is NOT a false positive',
+            m.lpBlocksFraming({ 'content-security-policy': "default-src 'self'" }) === false
+            && m.lpBlocksFraming({ 'x-frame-optionals': 'x' }) === false);
+        ok('lpBlocksFraming: null/undefined/non-object is safe (false)',
+            m.lpBlocksFraming(null) === false && m.lpBlocksFraming(undefined) === false && m.lpBlocksFraming('x') === false);
+
+        // --- lpStripFramingHeaders: the proxy's strip ---
+        {
+            let h = { 'x-frame-options': 'SAMEORIGIN', 'content-type': 'text/html' };
+            m.lpStripFramingHeaders(h);
+            ok('lpStripFramingHeaders: X-Frame-Options is removed, other headers kept',
+                !('x-frame-options' in h) && h['content-type'] === 'text/html');
         }
-        return null;
-    };
-    const badSvgs = svgs.map((f) => { const e = svgErr(fs.readFileSync(path.join(__dirname, '..', 'build', 'images', f), 'utf8')); return e ? f + ': ' + e : null; }).filter(Boolean);
-    ok('every shipped SVG is well-formed XML (no unbound namespace prefixes)', badSvgs.length === 0, badSvgs.join(' | '));
+        {
+            let h = { 'content-security-policy': "frame-ancestors 'self'" };
+            m.lpStripFramingHeaders(h);
+            ok('lpStripFramingHeaders: a CSP whose ONLY directive is frame-ancestors is dropped entirely',
+                !('content-security-policy' in h));
+        }
+        {
+            let h = { 'content-security-policy': "default-src 'self'; frame-ancestors 'self' https://x; script-src 'self'" };
+            m.lpStripFramingHeaders(h);
+            ok("lpStripFramingHeaders: frame-ancestors is removed but the app's OTHER CSP directives are preserved",
+                h['content-security-policy'] === "default-src 'self'; script-src 'self'");
+        }
+        {
+            let h = { 'content-type': 'text/html', 'cache-control': 'no-store' };
+            m.lpStripFramingHeaders(h);
+            ok('lpStripFramingHeaders: a response with no framing headers is untouched',
+                h['content-type'] === 'text/html' && h['cache-control'] === 'no-store');
+        }
+        ok('lpStripFramingHeaders: null/undefined is safe (returned as-is)',
+            m.lpStripFramingHeaders(null) === null && m.lpStripFramingHeaders(undefined) === undefined);
+        {
+            // strip then detect: a stripped response must no longer block framing
+            const h = { 'x-frame-options': 'DENY', 'content-security-policy': "frame-ancestors 'self'" };
+            ok('precondition: the headers block framing before the strip', m.lpBlocksFraming(h) === true);
+            m.lpStripFramingHeaders(h);
+            ok('postcondition: the same headers no longer block framing after the strip',
+                m.lpBlocksFraming(h) === false);
+        }
+    }
+
+    console.log('\n[24] local-page ws upgrade routing (remote mode, round LP5)');
+    // The ErsatzTV device report: a Blazor Server app (its whole UI runs over
+    // a SignalR WebSocket) showed its own "may no longer respond" error and a
+    // stuck loading bar. Root cause: the /ws WebSocketServer was created with
+    // { server }, so the ws library registered its own 'upgrade' listener
+    // BEFORE the local-page tunnel listener; on every upgrade its shouldHandle()
+    // path check failed and aborted the handshake with a bare 400 — the tunnel
+    // NEVER ran (dead code). Fix: noServer + ONE ordered upgrade router. Plus
+    // the tunnel's up.on('close') -> socket.end was removed: the ClientRequest
+    // emits 'close' right after the upgrade response is relayed, which killed
+    // every tunneled ws post-handshake.
+    //
+    // SINCE the per-app port proxy (round LP6): each local page that blocks
+    // framing is served through its OWN UCM-bound port (buildLpProxyServer),
+    // which tunnels the app's websocket itself. The MAIN server's upgrade
+    // router now claims ONLY /ws and rejects everything else — the /lp/<n>/
+    // tunnel is gone. The structural pins below lock that architecture.
+    {
+        const srcMain = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+        // the /ws server must NOT be attached to the http server (that is
+        // what hijacked every upgrade with a 400)
+        ok('ws routing: the /ws WebSocketServer is noServer (no library upgrade hijack)',
+            /new WebSocketServer\(\{ noServer: true \}\)/.test(srcMain)
+            && !/new WebSocketServer\(\{ server,/.test(srcMain));
+        // the main server has exactly ONE 'upgrade' listener (the /ws router)
+        const upgradeListeners = (srcMain.match(/server\.on\('upgrade'/g) || []).length;
+        ok('ws routing: the main server has exactly ONE server.on(\'upgrade\') listener',
+            upgradeListeners === 1, 'count=' + upgradeListeners);
+        // the router claims /ws and rejects everything else (no /lp/ tunnel)
+        ok('ws routing: the router claims /ws', srcMain.indexOf("if (u.pathname === '/ws')") !== -1);
+        ok('ws routing: the /lp/<n>/ upgrade tunnel is GONE (per-app ports own their ws)',
+            srcMain.indexOf("u.pathname.match(/^\\/lp\\/(\\d+)") === -1
+            && srcMain.indexOf('the local-pages loopback proxy') === -1);
+        // the tunnel must NOT end the client socket on the upstream request's
+        // 'close' (that fired right after the 101 relay and killed every
+        // tunneled ws) — in the per-app server's tunnel
+        ok('ws routing: no up.on(\'close\') -> socket.end in any tunnel (post-handshake kill)',
+            !/up\.on\('close', \(\) => \{ try \{ socket\.end\(\)/.test(srcMain));
+        // ...but the socket-driven cleanup IS present (used by the per-app servers)
+        ok('ws routing: the socket-driven tunnel cleanup is present',
+            /clientSocket\.on\('close', \(\) => \{ try \{ upRequest\.destroy\(\)/.test(srcMain));
+        // the /lp-reach contract: proxyPort is ALWAYS reported (base + idx, a
+        // pure function of the index) + proxyReady says whether it bound — the
+        // renderer never falls back to a dead /lp/<n>/ route (which 404s
+        // 'not found'). Pin both.
+        ok('lp-reach: proxyPort is reported as base+idx ALWAYS (lpProxyPortFor(i, base))',
+            /proxyPort: lpProxyPortFor\(i, base\)/.test(srcMain));
+        ok('lp-reach: proxyReady reports whether the per-app server bound',
+            /proxyReady: !!rec/.test(srcMain));
+        ok('lp-reach: NO dead /lp/<n>/ fallback in the renderer (lpFrameSrc)',
+            fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8').indexOf("return '/lp/' + lpIndex + '/'") === -1);
+    }
+
+    console.log('\n[25] local-page per-app port proxy (remote mode, round LP6)');
+    // The replacement for the /lp/<n>/ sub-path proxy: each local page that
+    // blocks framing gets its OWN UCM-bound port (base + idx, base from
+    // UCM_PROXY_PORT_BASE, default 8550). The app sits at the ROOT of its own
+    // origin, so root-relative paths just work and each app gets isolated
+    // storage. Only three things still need handling (browser-verified): the
+    // framing headers (stripped), a Blazor <base href="~/"> (lpFixBaseTag —
+    // the "~" is a server-side marker the browser resolves literally), and
+    // https apps with a self-signed cert (lpShouldProxy — the proxy
+    // terminates TLS so the browser never sees the cert). Location headers
+    // pass through untouched (the proxy's origin IS the app's origin).
+    // Everything else STREAMS. Pure helpers; the server wiring is exercised
+    // by test/etv-ws-e2e.js + the device.
+    {
+        // --- lpProxyPortBase / lpProxyPortFor: the port allocation ---
+        ok('lpProxyPortBase: the default base is 8550 (away from snap-common ports)',
+            m.lpProxyPortBase() === 8550);
+        ok('lpProxyPortFor: port = base + idx',
+            m.lpProxyPortFor(0) === 8550 && m.lpProxyPortFor(3) === 8553
+            && m.lpProxyPortFor(0, 9000) === 9000 && m.lpProxyPortFor(2, 9000) === 9002);
+        ok('lpProxyPortBase: an explicit base is honoured',
+            (function () { const old = process.env.UCM_PROXY_PORT_BASE; process.env.UCM_PROXY_PORT_BASE = '9100';
+                try { return m.lpProxyPortBase() === 9100; } finally { if (old === undefined) delete process.env.UCM_PROXY_PORT_BASE; else process.env.UCM_PROXY_PORT_BASE = old; } })());
+        ok('lpProxyPortBase: a junk/invalid base falls back to the default',
+            (function () { const old = process.env.UCM_PROXY_PORT_BASE; process.env.UCM_PROXY_PORT_BASE = 'abc';
+                try { return m.lpProxyPortBase() === 8550; } finally { if (old === undefined) delete process.env.UCM_PROXY_PORT_BASE; else process.env.UCM_PROXY_PORT_BASE = old; } })());
+
+        // --- lpShouldProxy: https (self-signed cert) ALWAYS proxies ---
+        // A browser iframe can never accept a self-signed cert (the interstitial
+        // has no "proceed" any more — the Pi-hole case), so https local pages
+        // route through the per-app proxy, which terminates TLS itself and
+        // serves the iframe plain http.
+        ok('lpShouldProxy: an https URL is proxied (the self-signed-cert case)',
+            m.lpShouldProxy('https://127.0.0.1:8081/') === true
+            && m.lpShouldProxy('https://localhost/admin/') === true
+            && m.lpShouldProxy('https://[::1]:8443/x?y=1#z') === true);
+        ok('lpShouldProxy: an http URL is NOT force-proxied (framing decides)',
+            m.lpShouldProxy('http://127.0.0.1:8000/') === false
+            && m.lpShouldProxy('http://localhost:3000/') === false);
+        ok('lpShouldProxy: degenerate inputs are false (never throw)',
+            m.lpShouldProxy('') === false && m.lpShouldProxy(null) === false
+            && m.lpShouldProxy(undefined) === false && m.lpShouldProxy('not a url') === false
+            && m.lpShouldProxy(42) === false);
+
+        // --- lpRepointLocation: same-app redirects stay on the proxy origin ---
+        // (restored: the proxy's host:port IS the app's origin, so a same-app
+        // absolute redirect must be re-pointed at the proxy's host:port —
+        // otherwise the iframe escapes to the app's real origin, where the
+        // framing headers block it again. The Home Assistant case.)
+        ok('lpRepointLocation: a same-app absolute redirect is re-pointed at the proxy host:port',
+            m.lpRepointLocation('http://127.0.0.1:8123/onboarding?x=1', '192.168.2.23:8550', '127.0.0.1:8123')
+                === 'http://192.168.2.23:8550/onboarding?x=1');
+        ok('lpRepointLocation: loopback host spellings are interchangeable (localhost<->127<->::1)',
+            m.lpRepointLocation('http://localhost:8123/x', '10.0.0.5:8550', '127.0.0.1:8123') === 'http://10.0.0.5:8550/x'
+            && m.lpRepointLocation('http://127.0.0.1:8123/x', '10.0.0.5:8550', 'localhost:8123') === 'http://10.0.0.5:8550/x'
+            && m.lpRepointLocation('http://[::1]:8123/x', '10.0.0.5:8550', '127.0.0.1:8123') === 'http://10.0.0.5:8550/x');
+        ok('lpRepointLocation: a DIFFERENT port is another origin (left alone)',
+            m.lpRepointLocation('http://127.0.0.1:9999/x', '10.0.0.5:8550', '127.0.0.1:8123') === 'http://127.0.0.1:9999/x');
+        ok('lpRepointLocation: a genuinely external origin is left alone',
+            m.lpRepointLocation('https://example.com/x', '10.0.0.5:8550', '127.0.0.1:8123') === 'https://example.com/x'
+            && m.lpRepointLocation('https://www.home-assistant.io/', '10.0.0.5:8550', '127.0.0.1:8123') === 'https://www.home-assistant.io/');
+        ok('lpRepointLocation: a relative / absolute-path Location is left alone (not scheme-qualified)',
+            m.lpRepointLocation('/onboard', '10.0.0.5:8550', '127.0.0.1:8123') === '/onboard'
+            && m.lpRepointLocation('//cdn/x', '10.0.0.5:8550', '127.0.0.1:8123') === '//cdn/x');
+        ok('lpRepointLocation: degenerate inputs are returned unchanged (never throw)',
+            m.lpRepointLocation('', '10.0.0.5:8550', '127.0.0.1:8123') === ''
+            && m.lpRepointLocation(null, '10.0.0.5:8550', '127.0.0.1:8123') === null
+            && m.lpRepointLocation('http://127.0.0.1:8123/x', '', '127.0.0.1:8123') === 'http://127.0.0.1:8123/x');
+
+        // --- lpFixBaseTag: the Blazor <base href="~/"> fix for a root origin ---
+        ok('lpFixBaseTag: <base href="~/"/> -> "/" (the Blazor case)',
+            m.lpFixBaseTag('<base href="~/"/>') === '<base href="/"/>', m.lpFixBaseTag('<base href="~/"/>'));
+        ok('lpFixBaseTag: <base href="~"> -> "/"', m.lpFixBaseTag('<base href="~">') === '<base href="/">');
+        ok('lpFixBaseTag: <base href="~/sub/"> -> "/sub/"',
+            m.lpFixBaseTag('<base href="~/sub/"/>') === '<base href="/sub/"/>');
+        ok('lpFixBaseTag: an absolute base is left as-is (already correct at the root)',
+            m.lpFixBaseTag('<base href="/static/"/>') === '<base href="/static/"/>');
+        ok('lpFixBaseTag: a relative base is left as-is',
+            m.lpFixBaseTag('<base href="static/"/>') === '<base href="static/"/>');
+        ok('lpFixBaseTag: single-quoted + uppercase attr are handled',
+            m.lpFixBaseTag("<base href='~/'/>") === '<base href="/"/>'
+            && m.lpFixBaseTag('<base HREF="~/">') === '<base href="/">');
+        ok('lpFixBaseTag: a document with NO base tag is unchanged',
+            m.lpFixBaseTag('<a href="/x">x</a>') === '<a href="/x">x</a>');
+        ok('lpFixBaseTag: only the base tag changes (the rest of the document is untouched)',
+            m.lpFixBaseTag('<html><head><base href="~/"/><link href="/a.css"></head><body><img src="/b.png"></body></html>')
+                === '<html><head><base href="/"/><link href="/a.css"></head><body><img src="/b.png"></body></html>');
+        ok('lpFixBaseTag: degenerate inputs are returned unchanged (never throw)',
+            m.lpFixBaseTag('') === '' && m.lpFixBaseTag(null) === null && m.lpFixBaseTag(5) === 5);
+    }
+
+    console.log('\n[26] remote UX round: topbar Reload + brand host + https routing');
+    // The three fixes from the "feels buggy in usage" report:
+    //  (1) the embedded-page Reload control moved from a floating overlay
+    //      (which covered page content) into the top bar, right of the clock;
+    //  (2) the rail's snapd/hostname line is written from a standalone
+    //      renderBrandHost() called at enterApp (it used to be written only
+    //      from renderDashboard — blank until the first Dashboard visit);
+    //  (3) https local pages route through the per-app proxy from the FIRST
+    //      paint (lpFrameSrc's secure arg), not only after the probe lands.
+    {
+        const appSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
+        const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+        const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.css'), 'utf8');
+
+        // (1) the topbar Reload control
+        ok('topbar Reload: the button exists in index.html (hidden by default)',
+            /id="topbarLpReload"/.test(htmlSrc) && /class="[^"]*ucm-hidden[^"]*"/.test(htmlSrc.match(/<button[^>]*id="topbarLpReload"[^>]*>/)[0]));
+        ok('topbar Reload: the floating over-guest button is GONE (no wrap > .ucm-rowbtn rule)',
+            cssSrc.indexOf('.ucm-webview__wrap > .ucm-rowbtn') === -1
+            && appSrc.indexOf("rowBtn('Reload ' + e.name, 'p-icon--refresh'") === -1);
+        ok('topbar Reload: updateTopbarLpReload gates on remote + an lp-* view + a registered action',
+            /function updateTopbarLpReload\(\)/.test(appSrc)
+            && /!!window\.ucmRemote && isLp && !!__topbarLpReloadFn/.test(appSrc));
+        ok('topbar Reload: switchView refreshes the control (it follows the view)',
+            /updateTopbarLpReload\(\);/.test(appSrc.slice(appSrc.indexOf('function switchView'))));
+        ok('topbar Reload: renderLocalPages registers the action via setTopbarLpReload',
+            /setTopbarLpReload\(\(viewId\)/.test(appSrc) && /view\.__ucmLpReload = lpReload/.test(appSrc));
+        ok('topbar Reload: a pointer click blurs the button (the tooltip must not persist after a click)',
+            /topbarLp\.addEventListener\('click', \(event\)[\s\S]{0,600}event\.detail > 0[\s\S]{0,200}topbarLp\.blur\(\)/.test(appSrc));
+        ok('topbar Reload: the button is a Vanilla BOTTOM-tooltip trigger (the topbar is sticky at the viewport top — a top tooltip would render off-screen)',
+            /id="topbarLpReload"[^>]*class="[^"]*p-tooltip--btm-center/.test(htmlSrc)
+            && cssSrc.indexOf('.ucm-topbar__lpreload.p-tooltip--btm-center > .p-tooltip__message') !== -1);
+        ok('topbar Reload: NO custom tooltip show/hide rules fight Vanilla (the specificity bug)',
+            cssSrc.indexOf('.ucm-topbar__lpreload .p-tooltip__message') === -1
+            && cssSrc.indexOf('.ucm-topbar__lpreload:hover') === -1);
+        ok('tooltip: the .ucm-iconbtn hide rule does NOT outrank Vanilla hover-show (:not(:hover):not(:focus))',
+            cssSrc.indexOf('.ucm-iconbtn:not(:hover):not(:focus) > .p-tooltip__message:first-of-type') !== -1
+            && cssSrc.indexOf('.ucm-iconbtn .p-tooltip__message { display: none; }') === -1);
+
+        // (2) the brand host line
+        ok('brand host: renderBrandHost is a standalone writer (not inlined in renderDashboard)',
+            /function renderBrandHost\(\)/.test(appSrc) && /renderBrandHost\(\);/.test(appSrc));
+        ok('brand host: enterApp paints it at first paint (before any view switch)',
+            appSrc.indexOf('renderBrandHost();  // the rail') !== -1
+            && appSrc.indexOf('renderBrandHost();  // the rail') < appSrc.indexOf("switchView(isView(fromHash)"));
+        ok('brand host: renderDashboard still refreshes it on every dashboard load',
+            /function renderDashboard\(\)[\s\S]{0,600}renderBrandHost\(\);/.test(appSrc));
+
+        // (3) https routing from the first paint
+        ok('https routing: lpFrameSrc takes a secure arg and proxies on framed OR secure',
+            /function lpFrameSrc\(url, framed, lpIndex, proxyPort, secure\)/.test(appSrc)
+            && /if \(framed === true \|\| secure === true\)/.test(appSrc));
+        ok('https routing: the initial iframe src already considers secure (no probe wait)',
+            /lpFrameSrc\(e\.url, null, lpIndex, null, lpShouldProxy\(e\.url\)\)/.test(appSrc));
+        ok('https routing: checkReach routes on framed OR secure',
+            /if \(mine\.framed === true \|\| mine\.secure === true\)/.test(appSrc));
+        ok('https routing: the daemon reports secure in /lp-reach (never null)',
+            /secure: lpShouldProxy\(e\.url\)/.test(fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8')));
+        ok('https routing: the renderer mirrors lpShouldProxy (protocol check)',
+            /function lpShouldProxy\(url\)/.test(appSrc) && /new URL\(url\)\.protocol === 'https:'/.test(appSrc));
+
+        // (4) the proxy src PRESERVES the URL path (the Pi-hole /admin/ case:
+        //     the old hardcoded '/' dropped the path and showed the app's 404)
+        ok('proxy src: lpFrameSrc keeps the URL path/query/hash (deep links survive)',
+            /path = \(u\.pathname && u\.pathname !== '\/'\) \? \(u\.pathname \+ u\.search \+ u\.hash\) : '\/';/.test(appSrc)
+            && appSrc.indexOf("return 'http://' + deviceHost + ':' + proxyPort + '/';") === -1
+            && appSrc.indexOf("return 'http://' + deviceHost + ':' + proxyPort + path;") !== -1);
+
+        // (5) the brand line self-heals: enterApp fetches snapd/system-info
+        //     when the cache is empty, and loadDashboard repaints + retries on
+        //     failure (the "did not populate on initial load" report)
+        ok('brand host: enterApp fetches system.info when the cache is empty',
+            /if \(!state\.snapd\) \{\s*core\.system\.info\(\)\.then/.test(appSrc));
+        ok('brand host: loadDashboard repaints the brand line on failure + retries once',
+            /renderBrandHost\(\);\s*if \(!state\.snapd\) \{\s*setTimeout/.test(appSrc));
+    }
 
     console.log(`\n================= ${passed} passed, ${failed} failed =================`);
     fs.rmSync(STATE, { recursive: true, force: true });

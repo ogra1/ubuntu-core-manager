@@ -52,6 +52,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 /* ------------------------------------------------------------------ *
  * 1. Constants & input-validation allow-lists (injection prevention)
@@ -2039,11 +2040,15 @@ function getLocalPages() {
  * written). Persists; the new list becomes visible to the renderer via the
  * status payload (the caller pushes it).
  */
+// A hook the remote frontend (initRemote) registers to re-sync its per-app
+// port proxies when the local-pages list changes. Null in the kiosk path.
+let onLocalPagesChanged = null;
 function setLocalPages(list) {
     const err = localPagesError(list);
     if (err) throw new Error('invalid local pages: ' + err);
     localPages = list.map((e) => ({ name: String(e.name).trim(), url: e.url }));
     localPagesPrefWrite(localPages);
+    if (onLocalPagesChanged) { try { onLocalPagesChanged(localPages); } catch { /* never break the set */ } }
     return getLocalPages();
 }
 /**
@@ -3314,6 +3319,16 @@ const api = {
     // round I: local pages (embedded localhost web UIs)
     getLocalPages, setLocalPages, validLocalPageUrl, validLocalPageName, localPagesError, LOCAL_PAGES_MAX,
     localPagesAllowSelfSignedCert,
+    // remote-mode local-page DIRECT load: loopback URL -> device LAN host (test [21])
+    lpDirectUrl,
+    // remote-mode local-page framing-header strip (section 11b; test [22])
+    lpStripFramingHeaders,
+    // remote-mode local-page framing-block detector (section 11b; test [22])
+    lpBlocksFraming,
+    // remote-mode local-page content-encoding decode (section 11b; test [23])
+    lpCanDecode, lpDecodeBody,
+    // remote-mode per-app port proxy (section 11c; test [25])
+    lpProxyPortBase, lpProxyPortFor, lpShouldProxy, lpRepointLocation, lpFixBaseTag,
     // store auth (optional, volatile)
     storeLogin, storeLogout,
 
@@ -3369,44 +3384,313 @@ module.exports = api;
  *     kiosk window hardening, IPC wiring, 15-min inactivity watchdog.
  * ------------------------------------------------------------------ */
 
-function initElectron() {
-    let electron;
-    try {
-        // eslint-disable-next-line global-require
-        electron = process.env.UCM_FAKE_ELECTRON ? global.UCM_FAKE_ELECTRON : require('electron');
-    } catch {
-        return null; // headless/test mode — module API above is the surface
-    }
-    // Under plain Node, the npm `electron` package resolves to the binary
-    // PATH STRING (or nothing useful); only the real Electron runtime
-    // provides `app`. Guard keeps this module headless-testable.
-    if (typeof electron === 'string' || !electron || !electron.app) return null;
-    const { app, BrowserWindow, ipcMain, session: eSession } = electron;
+/* registerIpcHandlers — the SINGLE source of truth for the UI's IPC surface
+ * (70 request channels + the activity beacon). Extracted verbatim from
+ * initElectron so the kiosk (ipcMain + the kiosk window's webContents) and
+ * the remote browser frontend (a websocket transport) register the SAME
+ * handlers, closing over the SAME session/watchdog/guard — no duplicated
+ * business logic, no second implementation to drift out of sync.
+ *
+ * deps:
+ *   guard          — the { ok, result|error } envelope wrapper (initElectron-local)
+ *   requireAuth    — throws unless the local admin session is authenticated
+ *   pushAuthStatus — pushes 'auth-status-changed' to the active frontend
+ *   armInactivity  — re-arms the 15-min inactivity watchdog
+ *   session        — the in-process auth/session object (module-level)
+ *   transport      — { register(channel, fn), push(channel, payload), onActivity(fn) }
+ *                    kiosk: register=ipcMain.handle, push=mainWin.webContents.send,
+ *                    onActivity=ipcMain.on('session:activity').
+ *                    remote: register=ws request router, push=ws broadcast,
+ *                    onActivity=ws ping/message.
+ * opts:
+ *   omitKeymaps    — when true (remote mode), the keymaps:* channels are NOT
+ *                    registered. The browser client has its own keyboard, so the
+ *                    device's ubuntu-frame keymap is irrelevant; suppressing the
+ *                    channels also makes the first-boot keymap-gated setup step
+ *                    unreachable (the UI's loadSetupKeymap() catch path skips the
+ *                    layout step on error — the existing graceful fallback). */
+function registerIpcHandlers(deps, opts) {
+    opts = opts || {};
+    const { guard, requireAuth, pushAuthStatus, armInactivity, session, transport } = deps;
+    const skip = (ch) => opts.omitKeymaps && ch.indexOf('keymaps:') === 0;
+    const register = (ch, fn) => { if (!skip(ch)) transport.register(ch, fn); };
 
-    // Test harness (UCM_FAKE_ELECTRON): wrap the wiring so a wiring-time
-    // TypeError (e.g. .then() on a sync handler) is observable from node tests.
-    try {
+// ---- local admin gate (the UI lock screen; offline) --------------
+register('auth:status', guard(() => authStatus()));
+// createLocalPassword/loginLocal/logoutLocal are SYNCHRONOUS (plain statusPayload
+// objects) — never .then() on them (TypeError: .then is not a function in the
+// real runtime; plain-node tests skip this wiring, so guard it in [10] below).
+register('auth:create', guard((password) => { const p = createLocalPassword(password); armInactivity(); pushAuthStatus(); return p; }));
+register('auth:login', guard((password) => { const p = loginLocal(password); armInactivity(); pushAuthStatus(); return p; }));
+register('auth:logout', guard(() => { const p = logoutLocal(); pushAuthStatus(); return p; }));
+// Console-privileged reset: re-confirms the CURRENT password (so a
+// compromised renderer cannot wipe the gate without it), then deletes
+// admin.cred -> next launch is first-boot setup again.
+register('auth:reset', guard((password) => { const p = resetLocalPassword(password); pushAuthStatus(); return p; }));
+// round 66: the inactivity lock timeout. Console-privileged (requireAuth)
+// like the reset — it is a security setting. The change is live:
+// setLockTimeout re-arms the active session's watchdog, and the new
+// payload (timeoutMs) flows through pushAuthStatus to the UI chip.
+register('auth:set-lock-timeout', guard((value) => { requireAuth(); const p = setLockTimeout(value); pushAuthStatus(); return p; }));
+// round A: the appearance (light/dark). A console-privileged setting like
+// timesync — it does not touch the gate. Live: setAppearance persists and
+// the new payload (appearance) flows through pushAuthStatus to the
+// renderer, which flips <html>.is-dark.
+register('settings:set-appearance', guard((value) => { requireAuth(); const p = setAppearance(value); pushAuthStatus(); return p; }));
+// round I: local pages (embedded localhost web UIs). Console-privileged
+// like appearance — set persists and the new list rides the auth status push.
+register('settings:set-local-pages', guard((list) => { requireAuth(); const p = setLocalPages(list); pushAuthStatus(); return p; }));
+// Activity beacon (mouse/keyboard/wheel from the UI): re-arm resets the real
+// lock clock to a full 15 minutes. Crucially we ALSO push the fresh expiresAt
+// to the renderer — the header pill is a local countdown from the last received
+// expiresAt, so without this push the pill would keep ticking to 0:00 (display
+// only) while main's real timer was correctly still ~15 min out (the "0:00 but
+// no lock" symptom). Ignored on the login screen so the gate itself never locks.
+transport.onActivity(() => {
+    if (session.localAuthenticated) { armInactivity(); pushAuthStatus(); }
+});
 
-    // ---- single instance guard --------------------------------------
-    if (!app.requestSingleInstanceLock()) {
-        app.quit();
-        return;
+// ---- optional store login (macaroons; needs network) ------------
+register('store:login', guard(async (email, password) => { const p = await storeLogin(email, password); pushAuthStatus(); return p; }));
+register('store:logout', guard(async () => { const p = await storeLogout(); pushAuthStatus(); return p; }));
+
+// ---- reads / writes (writes require the local gate) -------------
+register('sys:info', guard(async () => ({
+    snapd: await getSystemInfo().catch(() => null),
+    host: readHostStats(),
+    model: await getModelAssertion().catch(() => null),
+    netdev: readProcNetDev(),
+    warnings: await getWarnings().catch(() => []),
+})));
+// CPU utilization history (sparkline). Read-only /proc sampling, so it
+// is open to the local gate like the other diagnostics — no write path.
+register('sys:cpu', guard(() => readCpuUtilization()));
+// Net traffic rates (sparklines). Same read-only /proc class as sys:cpu.
+register('sys:net', guard(() => readNetTraffic()));
+register('sys:model', guard(() => getModelAssertion()));
+register('sys:serial', guard(() => getSerialAssertion()));
+// Data partition usage (/run/mnt/data on core, / elsewhere). Read-only.
+register('sys:data-disk', guard(getDataPartition));
+register('sys:changes', guard((select) => listChanges(select)));
+register('sys:change', guard((id) => getChange(id)));
+register('sys:netplan', guard(() => getNetplan()));
+
+register('snaps:list', guard(() => listSnaps()));
+register('snaps:info', guard((name) => getSnapInfo(name)));
+register('snaps:search', guard((q, n, mode) => searchSnaps(q, n, mode)));
+register('snaps:install', guard((name, channel) => { requireAuth(); return installSnap(name, channel); }));
+register('snaps:action', guard((name, action, extra) => { requireAuth(); return snapAction(name, action, extra || {}); }));
+register('snaps:component', guard((name, action, component) => { requireAuth(); return snapComponent(name, action, component); }));
+register('snaps:services', guard((name) => getSnapServices(name)));
+register('snaps:service', guard((name, app, action, opts) => { requireAuth(); return controlSnapService(name, app || null, action, opts || {}); }));
+register('snaps:conf-get', guard((name, key) => getSnapConfig(name, key || null)));
+register('snaps:conf-set', guard((name, conf) => { requireAuth(); return setSnapConfig(name, conf); }));
+// Round KM: the keyboard layout (ubuntu-frame external config). The READ
+// is open (the setup screen runs it at FIRST BOOT — no local gate, no
+// store login). The WRITE is the console-privileged keymap apply, with
+// the ONE extra door: it must ALSO work while !session.localInitialized
+// (first boot), because the layout has to be in place BEFORE the
+// administrator password is typed. (requireAuth() alone would lock the
+// very screen that needs it. The password create still gates the rest of
+// the console, so nothing sensitive is unlocked.)
+register('keymaps:list', guard(() => listKeymaps()));
+register('keymaps:current', guard(readKeymap));
+register('keymaps:apply', guard((id) => {
+    if (!session.localInitialized && !session.localAuthenticated) return applyKeymap(id);
+    requireAuth();
+    return applyKeymap(id);
+}));
+// The "asked once" flag (part 3): the read is open (the setup screen
+// runs it at first boot, pre-gate); the write carries the SAME first-
+// boot door as the apply (it is set as the layout step completes).
+register('keymaps:flag', guard(() => readKmFlag()));
+register('keymaps:set-flag', guard(() => {
+    if (!session.localInitialized && !session.localAuthenticated) return writeKmFlag(true);
+    requireAuth();
+    return writeKmFlag(true);
+}));
+
+// timesync / NTP (timeserver-control interface; reads are open, writes
+// are console-privileged like the other system changes)
+register('timesync:status', guard(() => timesyncStatus()));
+register('timesync:set-enabled', guard((b) => { requireAuth(); return timesyncSetEnabled(b); }));
+register('timesync:set-server', guard((s) => { requireAuth(); return timesyncSetServer(s); }));
+// round T: the Time card (the System page). Reads are auth-gated like
+// the other system reads; writes are console-privileged.
+register('system:time-read', guard(async () => {
+    requireAuth();
+    const out = { usec: null, zone: null, ntp: null, zones: null };
+    try { out.usec = await timeNowUsec(); } catch { /* timedate1 unreachable */ }
+    try { out.zone = await timeNowZone(); } catch { /* ditto */ }
+    try { out.ntp = await timeNtpEnabled(); } catch { /* ditto */ }
+    try { out.zones = listTimezones(); } catch (e) { out.zones = null; out.zonesError = String((e && e.message) || e); }
+    return out;
+}));
+register('system:time-set', guard(async (value) => { requireAuth(); return timeSet(value); }));
+register('system:timezone-write', guard(async (zone) => { requireAuth(); return timezoneWrite(zone); }));
+// ip forwarding (network-control interface; reads open, writes are
+// console-privileged like the other system changes)
+// network devices (round 53): the live list (open) + the per-device
+// netplan apply (console-privileged, like the other network changes)
+register('net:devices', guard(() => getNetDevices()));
+register('net:apply-device', guard((cfg) => { requireAuth(); return netApplyDevice(cfg); }));
+register('net:clear-seed', guard(() => { requireAuth(); return clearNetSeedBoilerplate(); }));
+register('net:forwarding-status', guard(() => ipfwdStatus()));
+register('net:forwarding-set', guard((b) => { requireAuth(); return ipfwdSet(b); }));
+
+// ---- round L: System page (console-privileged like every other page) ----
+// Journal (log-observe): the tail is read on demand; a follow streams
+// journalctl -f lines to the renderer over 'system:journal-line'.
+register('system:journal-tail', guard(async (opts) => {
+    requireAuth();
+    const r = await journalTail(opts);
+    return r;
+}));
+register('system:journal-follow', guard(async (opts) => {
+    requireAuth();
+    if (transport.push) {
+        journalFollow(opts,
+            (line) => { if (transport.push) transport.push('system:journal-line', line); },
+            (err) => { journalFollowKill(); });
     }
-    app.on('second-instance', () => {
-        if (mainWin && !mainWin.isDestroyed()) {
-            mainWin.show();
-            mainWin.focus();
+    return { started: true };
+}));
+register('system:journal-stop', guard(async () => {
+    requireAuth();
+    journalFollowKill();
+    return { stopped: true };
+}));
+// Refresh schedule (core config; async snapd change).
+register('system:refresh-read', guard(async () => {
+    requireAuth();
+    const value = await refreshTimerRead();
+    // 'valid' = the ACCEPTED-state flag ("" default / a valid structured
+    // timer / "managed" are all accepted); the user-INPUT grammar check is
+    // validRefreshTimer (the renderer uses that, main uses this).
+    return { value: value, valid: isRefreshTimerAccepted(value == null ? '' : value) };
+}));
+register('system:refresh-write', guard(async (value) => {
+    requireAuth();
+    return refreshTimerWrite(value);
+}));
+// Global refresh hold (round S): the sysinfo LIVE read (open-ish, authed
+// like every other machine read) + the hold/unhold change (console-
+// privileged, like the schedule write).
+register('system:refresh-hold-read', guard(async () => {
+    requireAuth();
+    return refreshHoldRead();
+}));
+register('system:refresh-hold', guard(async (hold) => {
+    requireAuth();
+    return setGlobalRefreshHold(hold === true);
+}));
+// Round S+2: the 'Refresh now' button (console-privileged, like the hold
+// write - it triggers a store refresh of all installed snaps).
+register('system:refresh-now', guard(async () => {
+    requireAuth();
+    return setGlobalRefreshNow();
+}));
+// Round MEM: the Memory card (core tmp.size + swap.size; console-
+// privileged like every other system-page write - the changes remount
+// /tmp and restart swapfile.service on the device).
+register('system:memory-read', guard(async () => {
+    requireAuth();
+    return memoryRead();
+}));
+register('system:memory-write', guard(async (field, value) => {
+    requireAuth();
+    return memoryWrite(field, value);
+}));
+// Round JRN: the Journal card's persistence toggle (core
+// journal.persistent; console-privileged like every system-page write -
+// the change creates/removes /var/log/journal + signals journald).
+register('system:journal-persistent-read', guard(async () => {
+    requireAuth();
+    return journalRead();
+}));
+register('system:journal-persistent-write', guard(async (value) => {
+    requireAuth();
+    return journalWrite(value);
+}));
+// Round RCV: the Recovery card (the `snap reboot --recover` /
+// --factory-reset frontend; console-privileged like the power actions —
+// the change reboots the device).
+register('system:recovery', guard(async (mode) => {
+    requireAuth();
+    const started = await recoveryBoot(mode);
+    return { started };
+}));
+// round USR: the Users card (SSH access via Ubuntu SSO accounts).
+// The list is an OPEN read (like every other socket read — the emails
+// are the device's own user list, not a secret); create/remove are
+// console-privileged writes (requireAuth) — they mutate the device's
+// SSH access.
+register('users:list', guard(() => listUsers()));
+register('users:create', guard((email, sudoer) => { requireAuth(); return createUser(email, sudoer); }));
+register('users:remove', guard((username) => { requireAuth(); return removeUser(username); }));
+// Power / scheduled shutdown (login1 over D-Bus; the shutdown interface
+// is D-BUS ONLY - no shell-out to poweroff/systemctl).
+register('system:power', guard(async (action) => {
+    requireAuth();
+    await powerAction(action);
+    return { started: true };
+}));
+register('system:power-schedule', guard(async (action, whenMs) => {
+    requireAuth();
+    return powerSchedule(action, whenMs);
+}));
+register('system:power-cancel-scheduled', guard(async () => {
+    requireAuth();
+    return powerCancelScheduled();
+}));
+register('system:power-scheduled', guard(async () => {
+    requireAuth();
+    return powerScheduledRead();
+}));
+// round P: the process modal (the `process-control` plug). The read is
+// open (anyone past the local gate can see the process table - the same
+// exposure as the journal / system stats); STOP is console-privileged
+// (requireAuth) and confirm-gated in the renderer, exactly like the power
+// actions. sig is a POSITIVE integer signal number; the renderer only
+// ever sends 9 (SIGKILL) / 15 (SIGTERM) / 18 (SIGCONT).
+register('system:procs', guard(() => readProcs()));
+register('system:proc-kill', guard((pid, sig) => { requireAuth(); return sendProcSignal(pid, sig); }));
+register('ifaces:list', guard(() => listInterfaces()));
+register('ifaces:connect', guard((plug, slot) => { requireAuth(); return connectInterface(plug, slot); }));
+register('ifaces:disconnect', guard((plug, slot) => { requireAuth(); return disconnectInterface(plug, slot); }));
+}
+
+/* createSessionRuntime — the shared auth/session runtime used by BOTH the
+ * kiosk (Electron window) and the remote browser frontend (websocket).
+ * Extracted verbatim from initElectron so the inactivity watchdog, the
+ * auth-status push, and the auth gate are ONE implementation, not two.
+ *
+ * push(channel, payload) — where status/journal pushes go:
+ *   kiosk:  (ch, payload) => mainWin.webContents.send(ch, payload)
+ *   remote: (ch, payload) => ws broadcast to the connected client
+ * Returns { guard, requireAuth, pushAuthStatus, armInactivity }. */
+function createSessionRuntime(push) {
+    // The { ok, result|error } envelope wrapper: every handler's payload is
+    // re-validated inside guard(), and transport-level details never reach the
+    // renderer (it sees resolve(result) / reject(Error(message)) only).
+    const guard = (fn) => async (event, ...args) => {
+        try {
+            const result = await fn(...args);
+            return { ok: true, result };
+        } catch (err) {
+            return { ok: false, error: String((err && err.message) || err) };
         }
-    });
+    };
+    // The UI gate is the LOCAL admin session, not store auth.
+    const requireAuth = () => {
+        if (!session.localAuthenticated) throw new Error('authentication required');
+    };
 
-    let mainWin = null;
     let inactivityTimer = null;
     let warnTimer = null;
 
     const pushAuthStatus = () => {
-        if (mainWin && !mainWin.isDestroyed()) {
-            mainWin.webContents.send('auth-status-changed', statusPayload());
-        }
+        push('auth-status-changed', statusPayload());
     };
 
     // ---- inactivity watchdog: 15 min, armed by any UI activity ------
@@ -3441,6 +3725,47 @@ function initElectron() {
     }
     // round 66: setLockTimeout re-arms the live session through this.
     armLockWatchdog = armInactivity;
+
+    return { guard, requireAuth, pushAuthStatus, armInactivity };
+}
+
+function initElectron() {
+    let electron;
+    try {
+        // eslint-disable-next-line global-require
+        electron = process.env.UCM_FAKE_ELECTRON ? global.UCM_FAKE_ELECTRON : require('electron');
+    } catch {
+        return null; // headless/test mode — module API above is the surface
+    }
+    // Under plain Node, the npm `electron` package resolves to the binary
+    // PATH STRING (or nothing useful); only the real Electron runtime
+    // provides `app`. Guard keeps this module headless-testable.
+    if (typeof electron === 'string' || !electron || !electron.app) return null;
+    const { app, BrowserWindow, ipcMain, session: eSession } = electron;
+
+    // Test harness (UCM_FAKE_ELECTRON): wrap the wiring so a wiring-time
+    // TypeError (e.g. .then() on a sync handler) is observable from node tests.
+    try {
+
+    // ---- single instance guard --------------------------------------
+    if (!app.requestSingleInstanceLock()) {
+        app.quit();
+        return;
+    }
+    app.on('second-instance', () => {
+        if (mainWin && !mainWin.isDestroyed()) {
+            mainWin.show();
+            mainWin.focus();
+        }
+    });
+
+    let mainWin = null;
+    // The session runtime (guard/requireAuth/pushAuthStatus/armInactivity) is
+    // shared with the remote browser frontend (see createSessionRuntime above).
+    // The kiosk push targets the kiosk window's webContents; the remote push
+    // (UCM_REMOTE=1) targets the websocket broadcast.
+    const { guard, requireAuth, pushAuthStatus, armInactivity } = createSessionRuntime(
+        (ch, payload) => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(ch, payload); });
 
     // ---- kiosk window -------------------------------------------------
     function createKioskWindow() {
@@ -3885,263 +4210,18 @@ function initElectron() {
         }
     }
 
-    // ---- IPC wiring: every handler re-validates its payload ---------
-    const guard = (fn) => async (event, ...args) => {
-        try {
-            const result = await fn(...args);
-            return { ok: true, result };
-        } catch (err) {
-            return { ok: false, error: String((err && err.message) || err) };
-        }
+    // The handler table is shared with the remote browser frontend (see
+    // registerIpcHandlers above). The kiosk transport wires ipcMain + the
+    // kiosk window's webContents; the remote transport (UCM_REMOTE=1) wires a
+    // websocket server. Same handlers, same session/watchdog — no duplication.
+    const ipcTransport = {
+        register: (ch, fn) => ipcMain.handle(ch, fn),
+        push: (ch, payload) => {
+            if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(ch, payload);
+        },
+        onActivity: (fn) => ipcMain.on('session:activity', fn),
     };
-    // The UI gate is the LOCAL admin session, not store auth.
-    const requireAuth = () => {
-        if (!session.localAuthenticated) throw new Error('authentication required');
-    };
-
-    // ---- local admin gate (the UI lock screen; offline) --------------
-    ipcMain.handle('auth:status', guard(() => authStatus()));
-    // createLocalPassword/loginLocal/logoutLocal are SYNCHRONOUS (plain statusPayload
-    // objects) — never .then() on them (TypeError: .then is not a function in the
-    // real runtime; plain-node tests skip this wiring, so guard it in [10] below).
-    ipcMain.handle('auth:create', guard((password) => { const p = createLocalPassword(password); armInactivity(); pushAuthStatus(); return p; }));
-    ipcMain.handle('auth:login', guard((password) => { const p = loginLocal(password); armInactivity(); pushAuthStatus(); return p; }));
-    ipcMain.handle('auth:logout', guard(() => { const p = logoutLocal(); pushAuthStatus(); return p; }));
-    // Console-privileged reset: re-confirms the CURRENT password (so a
-    // compromised renderer cannot wipe the gate without it), then deletes
-    // admin.cred -> next launch is first-boot setup again.
-    ipcMain.handle('auth:reset', guard((password) => { const p = resetLocalPassword(password); pushAuthStatus(); return p; }));
-    // round 66: the inactivity lock timeout. Console-privileged (requireAuth)
-    // like the reset — it is a security setting. The change is live:
-    // setLockTimeout re-arms the active session's watchdog, and the new
-    // payload (timeoutMs) flows through pushAuthStatus to the UI chip.
-    ipcMain.handle('auth:set-lock-timeout', guard((value) => { requireAuth(); const p = setLockTimeout(value); pushAuthStatus(); return p; }));
-    // round A: the appearance (light/dark). A console-privileged setting like
-    // timesync — it does not touch the gate. Live: setAppearance persists and
-    // the new payload (appearance) flows through pushAuthStatus to the
-    // renderer, which flips <html>.is-dark.
-    ipcMain.handle('settings:set-appearance', guard((value) => { requireAuth(); const p = setAppearance(value); pushAuthStatus(); return p; }));
-    // round I: local pages (embedded localhost web UIs). Console-privileged
-    // like appearance — set persists and the new list rides the auth status push.
-    ipcMain.handle('settings:set-local-pages', guard((list) => { requireAuth(); const p = setLocalPages(list); pushAuthStatus(); return p; }));
-    // Activity beacon (mouse/keyboard/wheel from the UI): re-arm resets the real
-    // lock clock to a full 15 minutes. Crucially we ALSO push the fresh expiresAt
-    // to the renderer — the header pill is a local countdown from the last received
-    // expiresAt, so without this push the pill would keep ticking to 0:00 (display
-    // only) while main's real timer was correctly still ~15 min out (the "0:00 but
-    // no lock" symptom). Ignored on the login screen so the gate itself never locks.
-    ipcMain.on('session:activity', () => {
-        if (session.localAuthenticated) { armInactivity(); pushAuthStatus(); }
-    });
-
-    // ---- optional store login (macaroons; needs network) ------------
-    ipcMain.handle('store:login', guard(async (email, password) => { const p = await storeLogin(email, password); pushAuthStatus(); return p; }));
-    ipcMain.handle('store:logout', guard(async () => { const p = await storeLogout(); pushAuthStatus(); return p; }));
-
-    // ---- reads / writes (writes require the local gate) -------------
-    ipcMain.handle('sys:info', guard(async () => ({
-        snapd: await getSystemInfo().catch(() => null),
-        host: readHostStats(),
-        model: await getModelAssertion().catch(() => null),
-        netdev: readProcNetDev(),
-        warnings: await getWarnings().catch(() => []),
-    })));
-    // CPU utilization history (sparkline). Read-only /proc sampling, so it
-    // is open to the local gate like the other diagnostics — no write path.
-    ipcMain.handle('sys:cpu', guard(() => readCpuUtilization()));
-    // Net traffic rates (sparklines). Same read-only /proc class as sys:cpu.
-    ipcMain.handle('sys:net', guard(() => readNetTraffic()));
-    ipcMain.handle('sys:model', guard(() => getModelAssertion()));
-    ipcMain.handle('sys:serial', guard(() => getSerialAssertion()));
-    // Data partition usage (/run/mnt/data on core, / elsewhere). Read-only.
-    ipcMain.handle('sys:data-disk', guard(getDataPartition));
-    ipcMain.handle('sys:changes', guard((select) => listChanges(select)));
-    ipcMain.handle('sys:change', guard((id) => getChange(id)));
-    ipcMain.handle('sys:netplan', guard(() => getNetplan()));
-
-    ipcMain.handle('snaps:list', guard(() => listSnaps()));
-    ipcMain.handle('snaps:info', guard((name) => getSnapInfo(name)));
-    ipcMain.handle('snaps:search', guard((q, n, mode) => searchSnaps(q, n, mode)));
-    ipcMain.handle('snaps:install', guard((name, channel) => { requireAuth(); return installSnap(name, channel); }));
-    ipcMain.handle('snaps:action', guard((name, action, extra) => { requireAuth(); return snapAction(name, action, extra || {}); }));
-    ipcMain.handle('snaps:component', guard((name, action, component) => { requireAuth(); return snapComponent(name, action, component); }));
-    ipcMain.handle('snaps:services', guard((name) => getSnapServices(name)));
-    ipcMain.handle('snaps:service', guard((name, app, action, opts) => { requireAuth(); return controlSnapService(name, app || null, action, opts || {}); }));
-    ipcMain.handle('snaps:conf-get', guard((name, key) => getSnapConfig(name, key || null)));
-    ipcMain.handle('snaps:conf-set', guard((name, conf) => { requireAuth(); return setSnapConfig(name, conf); }));
-    // Round KM: the keyboard layout (ubuntu-frame external config). The READ
-    // is open (the setup screen runs it at FIRST BOOT — no local gate, no
-    // store login). The WRITE is the console-privileged keymap apply, with
-    // the ONE extra door: it must ALSO work while !session.localInitialized
-    // (first boot), because the layout has to be in place BEFORE the
-    // administrator password is typed. (requireAuth() alone would lock the
-    // very screen that needs it. The password create still gates the rest of
-    // the console, so nothing sensitive is unlocked.)
-    ipcMain.handle('keymaps:list', guard(() => listKeymaps()));
-    ipcMain.handle('keymaps:current', guard(readKeymap));
-    ipcMain.handle('keymaps:apply', guard((id) => {
-        if (!session.localInitialized && !session.localAuthenticated) return applyKeymap(id);
-        requireAuth();
-        return applyKeymap(id);
-    }));
-    // The "asked once" flag (part 3): the read is open (the setup screen
-    // runs it at first boot, pre-gate); the write carries the SAME first-
-    // boot door as the apply (it is set as the layout step completes).
-    ipcMain.handle('keymaps:flag', guard(() => readKmFlag()));
-    ipcMain.handle('keymaps:set-flag', guard(() => {
-        if (!session.localInitialized && !session.localAuthenticated) return writeKmFlag(true);
-        requireAuth();
-        return writeKmFlag(true);
-    }));
-
-    // timesync / NTP (timeserver-control interface; reads are open, writes
-    // are console-privileged like the other system changes)
-    ipcMain.handle('timesync:status', guard(() => timesyncStatus()));
-    ipcMain.handle('timesync:set-enabled', guard((b) => { requireAuth(); return timesyncSetEnabled(b); }));
-    ipcMain.handle('timesync:set-server', guard((s) => { requireAuth(); return timesyncSetServer(s); }));
-    // round T: the Time card (the System page). Reads are auth-gated like
-    // the other system reads; writes are console-privileged.
-    ipcMain.handle('system:time-read', guard(async () => {
-        requireAuth();
-        const out = { usec: null, zone: null, ntp: null, zones: null };
-        try { out.usec = await timeNowUsec(); } catch { /* timedate1 unreachable */ }
-        try { out.zone = await timeNowZone(); } catch { /* ditto */ }
-        try { out.ntp = await timeNtpEnabled(); } catch { /* ditto */ }
-        try { out.zones = listTimezones(); } catch (e) { out.zones = null; out.zonesError = String((e && e.message) || e); }
-        return out;
-    }));
-    ipcMain.handle('system:time-set', guard(async (value) => { requireAuth(); return timeSet(value); }));
-    ipcMain.handle('system:timezone-write', guard(async (zone) => { requireAuth(); return timezoneWrite(zone); }));
-    // ip forwarding (network-control interface; reads open, writes are
-    // console-privileged like the other system changes)
-    // network devices (round 53): the live list (open) + the per-device
-    // netplan apply (console-privileged, like the other network changes)
-    ipcMain.handle('net:devices', guard(() => getNetDevices()));
-    ipcMain.handle('net:apply-device', guard((cfg) => { requireAuth(); return netApplyDevice(cfg); }));
-    ipcMain.handle('net:clear-seed', guard(() => { requireAuth(); return clearNetSeedBoilerplate(); }));
-    ipcMain.handle('net:forwarding-status', guard(() => ipfwdStatus()));
-    ipcMain.handle('net:forwarding-set', guard((b) => { requireAuth(); return ipfwdSet(b); }));
-
-    // ---- round L: System page (console-privileged like every other page) ----
-    // Journal (log-observe): the tail is read on demand; a follow streams
-    // journalctl -f lines to the renderer over 'system:journal-line'.
-    ipcMain.handle('system:journal-tail', guard(async (opts) => {
-        requireAuth();
-        const r = await journalTail(opts);
-        return r;
-    }));
-    ipcMain.handle('system:journal-follow', guard(async (opts) => {
-        requireAuth();
-        if (mainWin && !mainWin.isDestroyed()) {
-            journalFollow(opts,
-                (line) => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('system:journal-line', line); },
-                (err) => { journalFollowKill(); });
-        }
-        return { started: true };
-    }));
-    ipcMain.handle('system:journal-stop', guard(async () => {
-        requireAuth();
-        journalFollowKill();
-        return { stopped: true };
-    }));
-    // Refresh schedule (core config; async snapd change).
-    ipcMain.handle('system:refresh-read', guard(async () => {
-        requireAuth();
-        const value = await refreshTimerRead();
-        // 'valid' = the ACCEPTED-state flag ("" default / a valid structured
-        // timer / "managed" are all accepted); the user-INPUT grammar check is
-        // validRefreshTimer (the renderer uses that, main uses this).
-        return { value: value, valid: isRefreshTimerAccepted(value == null ? '' : value) };
-    }));
-    ipcMain.handle('system:refresh-write', guard(async (value) => {
-        requireAuth();
-        return refreshTimerWrite(value);
-    }));
-    // Global refresh hold (round S): the sysinfo LIVE read (open-ish, authed
-    // like every other machine read) + the hold/unhold change (console-
-    // privileged, like the schedule write).
-    ipcMain.handle('system:refresh-hold-read', guard(async () => {
-        requireAuth();
-        return refreshHoldRead();
-    }));
-    ipcMain.handle('system:refresh-hold', guard(async (hold) => {
-        requireAuth();
-        return setGlobalRefreshHold(hold === true);
-    }));
-    // Round S+2: the 'Refresh now' button (console-privileged, like the hold
-    // write - it triggers a store refresh of all installed snaps).
-    ipcMain.handle('system:refresh-now', guard(async () => {
-        requireAuth();
-        return setGlobalRefreshNow();
-    }));
-    // Round MEM: the Memory card (core tmp.size + swap.size; console-
-    // privileged like every other system-page write - the changes remount
-    // /tmp and restart swapfile.service on the device).
-    ipcMain.handle('system:memory-read', guard(async () => {
-        requireAuth();
-        return memoryRead();
-    }));
-    ipcMain.handle('system:memory-write', guard(async (field, value) => {
-        requireAuth();
-        return memoryWrite(field, value);
-    }));
-    // Round JRN: the Journal card's persistence toggle (core
-    // journal.persistent; console-privileged like every system-page write -
-    // the change creates/removes /var/log/journal + signals journald).
-    ipcMain.handle('system:journal-persistent-read', guard(async () => {
-        requireAuth();
-        return journalRead();
-    }));
-    ipcMain.handle('system:journal-persistent-write', guard(async (value) => {
-        requireAuth();
-        return journalWrite(value);
-    }));
-    // Round RCV: the Recovery card (the `snap reboot --recover` /
-    // --factory-reset frontend; console-privileged like the power actions —
-    // the change reboots the device).
-    ipcMain.handle('system:recovery', guard(async (mode) => {
-        requireAuth();
-        const started = await recoveryBoot(mode);
-        return { started };
-    }));
-    // round USR: the Users card (SSH access via Ubuntu SSO accounts).
-    // The list is an OPEN read (like every other socket read — the emails
-    // are the device's own user list, not a secret); create/remove are
-    // console-privileged writes (requireAuth) — they mutate the device's
-    // SSH access.
-    ipcMain.handle('users:list', guard(() => listUsers()));
-    ipcMain.handle('users:create', guard((email, sudoer) => { requireAuth(); return createUser(email, sudoer); }));
-    ipcMain.handle('users:remove', guard((username) => { requireAuth(); return removeUser(username); }));
-    // Power / scheduled shutdown (login1 over D-Bus; the shutdown interface
-    // is D-BUS ONLY - no shell-out to poweroff/systemctl).
-    ipcMain.handle('system:power', guard(async (action) => {
-        requireAuth();
-        await powerAction(action);
-        return { started: true };
-    }));
-    ipcMain.handle('system:power-schedule', guard(async (action, whenMs) => {
-        requireAuth();
-        return powerSchedule(action, whenMs);
-    }));
-    ipcMain.handle('system:power-cancel-scheduled', guard(async () => {
-        requireAuth();
-        return powerCancelScheduled();
-    }));
-    ipcMain.handle('system:power-scheduled', guard(async () => {
-        requireAuth();
-        return powerScheduledRead();
-    }));
-    // round P: the process modal (the `process-control` plug). The read is
-    // open (anyone past the local gate can see the process table - the same
-    // exposure as the journal / system stats); STOP is console-privileged
-    // (requireAuth) and confirm-gated in the renderer, exactly like the power
-    // actions. sig is a POSITIVE integer signal number; the renderer only
-    // ever sends 9 (SIGKILL) / 15 (SIGTERM) / 18 (SIGCONT).
-    ipcMain.handle('system:procs', guard(() => readProcs()));
-    ipcMain.handle('system:proc-kill', guard((pid, sig) => { requireAuth(); return sendProcSignal(pid, sig); }));
-    ipcMain.handle('ifaces:list', guard(() => listInterfaces()));
-    ipcMain.handle('ifaces:connect', guard((plug, slot) => { requireAuth(); return connectInterface(plug, slot); }));
-    ipcMain.handle('ifaces:disconnect', guard((plug, slot) => { requireAuth(); return disconnectInterface(plug, slot); }));
+    registerIpcHandlers({ guard, requireAuth, pushAuthStatus, armInactivity, session, transport: ipcTransport });
 
     // ---- app lifecycle ------------------------------------------------
     app.whenReady().then(() => {
@@ -4161,4 +4241,933 @@ function initElectron() {
     } catch (wireErr) { app.__wireErr = wireErr; throw wireErr; }
 }
 
-try { initElectron(); } catch (e) { process.__ucmWireErr = e; }
+
+// Rewrite a LOOPBACK local-page URL so a LAN browser can load the app
+// DIRECTLY at its real origin (option B — direct load). The stored entry
+// URL is loopback (http://localhost:8000, http://127.0.0.1:8000,
+// http://[::1]:8000); on the device that resolves to the device itself,
+// but a LAN browser would resolve 'localhost' to ITS OWN machine. So we
+// swap the loopback HOST for the device's LAN host (the same host the
+// browser used to reach the UCM remote frontend — window.location.hostname
+// in the renderer), keeping the protocol, port, path, query and hash.
+//
+// This gives the app its REAL origin inside the iframe, so window.location
+// is correct: runtime-built API base URLs, absolute asset paths and
+// href="/" navigation all behave exactly as they do in the kiosk's
+// <webview>. Only loopback hosts are rewritten; a non-loopback URL (which
+// validLocalPageUrl already rejects on the server) is returned unchanged.
+//
+// Pure function, unit-tested in test/run-integration.js [21].
+function lpDirectUrl(url, deviceHost) {
+    if (typeof url !== 'string' || url === '') return url;
+    let u;
+    try { u = new URL(url); } catch { return url; }
+    if (!LOCAL_PAGE_HOSTS.includes(u.hostname.toLowerCase().replace(/^\[|\]$/g, ''))) return url;
+    if (typeof deviceHost !== 'string' || deviceHost === '') return url;
+    // Rebuild with the device host. URL.toString() re-adds the brackets
+    // around an IPv6 literal automatically, and preserves port/path/query/
+    // hash. We only change the host.
+    u.hostname = deviceHost;
+    return u.toString();
+}
+
+// Strip the framing-blocking response headers so a local page that sets
+// X-Frame-Options / CSP frame-ancestors can still be framed by the remote
+// frontend's proxy (the kiosk's <webview> is exempt from these; the browser
+// iframe is not). Two mechanisms, both handled:
+//   - X-Frame-Options: DENY / SAMEORIGIN  -> removed entirely.
+//   - Content-Security-Policy: ... frame-ancestors <list> ...  -> the
+//     frame-ancestors directive is removed; the REST of the CSP is preserved
+//     verbatim (an app's other CSP directives — script-src, style-src, … —
+//     are its own security policy and must not be weakened). If frame-ancestors
+//     was the ONLY directive, the whole header is dropped.
+//
+// This is a deliberate, local-trust decision: the framed pages are the
+// device's OWN loopback services, surfaced through the user's authenticated
+// remote console — the same trust boundary the kiosk's <webview> already
+// draws. It does NOT touch the app's other security headers.
+//
+// Mutates and returns the SAME headers object (Node's ur.headers is a plain
+// lower-cased-key object). Pure enough to unit-test in test/run-integration.js
+// [22]; the per-app port proxy calls it on every proxied response.
+function lpStripFramingHeaders(headers) {
+    if (!headers || typeof headers !== 'object') return headers;
+    // X-Frame-Options: gone. (Node lower-cases incoming header keys.)
+    delete headers['x-frame-options'];
+    // CSP: drop ONLY the frame-ancestors directive, keep the rest.
+    const csp = headers['content-security-policy'];
+    if (typeof csp === 'string' && csp !== '') {
+        const kept = csp.split(';')
+            .map((d) => d.trim())
+            .filter((d) => d !== '' && !/^frame-ancestors/i.test(d));
+        if (kept.length) headers['content-security-policy'] = kept.join('; ');
+        else delete headers['content-security-policy'];
+    }
+    return headers;
+}
+
+// True when a response's headers would BLOCK the browser from framing it:
+// X-Frame-Options (any value) or a CSP frame-ancestors directive. The browser
+// iframe enforces those; the kiosk's <webview> does not. The remote probe uses
+// this to decide whether a local page must be routed through the /lp/<n>/
+// proxy (which strips the headers) instead of being loaded directly.
+// Pure + exported for tests (test [22]).
+function lpBlocksFraming(headers) {
+    if (!headers || typeof headers !== 'object') return false;
+    if (headers['x-frame-options']) return true;
+    const csp = headers['content-security-policy'];
+    if (typeof csp === 'string' && /(^|;)\s*frame-ancestors/i.test(csp)) return true;
+    return false;
+}
+
+/* ------------------------------------------------------------------ *
+ * 11b. Per-app port proxy (remote mode only) — the replacement for the
+ *      /lp/<n>/ sub-path proxy.
+ *
+ *      WHY: the sub-path proxy frames every local page under ONE shared
+ *      origin (the UCM frontend's :8443), so all framed apps collide on
+ *      localStorage / cookies, and every absolute asset path / <base> /
+ *      redirect has to be rewritten to carry the /lp/<n>/ prefix. The
+ *      per-app port proxy gives each local page its OWN UCM-bound port
+ *      instead: the LAN browser's iframe loads http://<device>:<proxyPort>/,
+ *      the app sits at the ROOT of its own origin, so root-relative paths
+ *      just work, each app gets isolated storage, and the body can be
+ *      STREAMED (no buffering, no gzip decode). The app's REAL port is
+ *      untouched — the proxy port is an ADDITIONAL origin only the remote
+ *      iframe uses.
+ *
+ *      What still needs handling under a per-app port (browser-verified):
+ *        - framing headers: still stripped (the app sends X-Frame-Options /
+ *          frame-ancestors; the proxy removes them — lpStripFramingHeaders).
+ *        - <base href="~/"/> (Blazor/ASP.NET): the "~" is a SERVER-side root
+ *          marker; the browser resolves it LITERALLY against the document
+ *          URL, so under a root origin it becomes /~/ (wrong — assets 404).
+ *          Fixed by lpFixBaseTag (rewrite the base tag to "/"), buffering
+ *          text/html only.
+ *        - https apps with a SELF-SIGNED cert (Pi-hole, LXD): a browser
+ *          iframe CANNOT be told to accept one (the interstitial has no
+ *          "proceed" any more), so https local pages ALWAYS route through
+ *          the proxy (lpShouldProxy) — the proxy terminates TLS itself
+ *          (rejectUnauthorized: false, the same local-trust decision the
+ *          kiosk's scoped certificate-error allowance makes) and serves the
+ *          iframe plain http on the proxy port.
+ *        - same-app absolute redirects (Home Assistant's onboarding 302 ->
+ *          http://127.0.0.1:8123/): the app's Location headers pass through
+ *          UNTOUCHED — the proxy's own origin IS the app's origin (same
+ *          host:port), so a redirect back at the app is already a redirect
+ *          back at the proxy; re-writing it would only risk mangling a
+ *          legitimately different origin.
+ *      Everything else streams untouched.
+ *
+ *      Pure functions, unit-tested in test/run-integration.js [25].
+ * ------------------------------------------------------------------ */
+
+// The default base port for the per-app proxies. 8550 is deliberately away
+// from the ports snaps commonly use (3000/5000/8000/8080) and from UCM's own
+// 8443. Configurable via UCM_PROXY_PORT_BASE. LOCAL_PAGES_MAX (10) ports are
+// allocated: base .. base+9.
+const LP_PROXY_PORT_DEFAULT = 8550;
+
+// The configured base port (env override, else the default). Pure.
+function lpProxyPortBase() {
+    const v = parseInt(process.env.UCM_PROXY_PORT_BASE || '', 10);
+    return Number.isInteger(v) && v > 0 && v < 65536 ? v : LP_PROXY_PORT_DEFAULT;
+}
+
+// The proxy port for local page index `idx` (base + idx). Pure.
+function lpProxyPortFor(idx, base) {
+    const b = Number.isInteger(base) ? base : lpProxyPortBase();
+    return b + idx;
+}
+
+// Decide whether a local page MUST be routed through its per-app proxy
+// instead of being direct-loaded in the iframe. Two cases, both about the
+// browser refusing to embed a page the proxy could otherwise serve:
+//
+//  (a) https with a SELF-SIGNED cert (Pi-hole, LXD, ...). A browser iframe
+//      cannot be told to accept one: the cert interstitial has no "proceed"
+//      any more, and the kiosk's scoped certificate-error allowance (round J)
+//      exists precisely because there is no man-in-the-middle channel on
+//      loopback. The proxy terminates TLS itself (rejectUnauthorized: false —
+//      the same local-trust decision) and serves the iframe plain http on the
+//      proxy port, so the cert never reaches the browser at all.
+//  (b) framing-blocking headers (X-Frame-Options / CSP frame-ancestors) —
+//      the daemon's probe reports those separately ('framed'); the renderer
+//      routes on the union of the two.
+//
+// Pure + exported for tests (test [25]).
+function lpShouldProxy(url) {
+    if (typeof url !== 'string' || url === '') return false;
+    try { return new URL(url).protocol === 'https:'; } catch { return false; }
+}
+
+// Re-point a redirect Location header at the PER-APP PROXY's own origin.
+// Under a per-app port the proxy's host:port IS the app's origin, so a
+// same-app absolute redirect (Home Assistant's onboarding 302 ->
+// http://127.0.0.1:8123/) is already pointing back at the app — but at the
+// app's REAL origin, where the framing headers would block the iframe again.
+// So a Location whose host is a LOOPBACK host (any spelling) AND whose port
+// equals the app's own port is re-pointed at the proxy's host:port (the
+// browser's view of this app), keeping path/query/hash. A redirect to a
+// GENUINELY different origin (a CDN, another host, another port) is left
+// alone. `selfOrigin` is the app's own origin as "host:port". Pure.
+function lpRepointLocation(loc, reqHost, selfOrigin) {
+    if (typeof loc !== 'string' || loc === '' || typeof reqHost !== 'string' || reqHost === '') return loc;
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(loc)) return loc;  // not scheme-qualified: leave it
+    try {
+        const lu = new URL(loc);
+        const h = lu.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        const port = lu.port || (lu.protocol === 'https:' ? '443' : '80');
+        // Is this redirect pointing back at the app's OWN loopback origin?
+        const selfPort = (typeof selfOrigin === 'string' && selfOrigin) ? selfOrigin.split(':')[1] : null;
+        if (LOCAL_PAGE_HOSTS.includes(h) && selfPort && port === selfPort) {
+            // yes: re-point it at the proxy's own host:port (the browser's
+            // view of this app), preserving protocol/path/query/hash.
+            lu.host = reqHost;
+            return lu.toString();
+        }
+    } catch { /* unparseable: leave it alone */ }
+    return loc;  // genuinely another origin
+}
+
+// Fix a <base href="..."> tag for a ROOT origin. Blazor/ASP.NET emits
+// <base href="~/"/> — the "~" is a server-side root marker the browser
+// resolves LITERALLY, so under the per-app proxy's root origin it becomes
+// /~/ (wrong). Map "~/" -> "/", "~" -> "/", "~/x" -> "/x"; an absolute or
+// relative base is left as-is (it already resolves correctly at the root).
+// Returns the rewritten HTML (only the base tag changes). Pure.
+function lpFixBaseTag(html) {
+    if (typeof html !== 'string' || html === '') return html;
+    return html.replace(/<base\b([^>]*)>/gi, (whole, attrs) => {
+        return '<base' + attrs.replace(/\bhref\s*=\s*("([^"]*)"|'([^']*)')/i, (w, q, dq, sq) => {
+            const inner = dq !== undefined ? dq : sq;
+            if (inner === undefined) return w;
+            let rw;
+            if (inner === '~/' || inner === '~') rw = '/';
+            else if (inner.startsWith('~/')) rw = '/' + inner.slice(2);
+            else rw = inner;  // absolute/relative: already correct at the root
+            return 'href="' + rw + '"';
+        }) + '>';
+    });
+}
+
+// ------------------------------------------------------------------ *
+// Local-page proxy: content-encoding handling.
+//
+// The proxy REWRITES rewritable bodies (it must — absolute asset paths
+// have to gain the /lp/<n>/ prefix), so it cannot simply pipe a compressed
+// response through: rewriting compressed bytes is impossible, and leaving a
+// stale Content-Encoding: gzip on a body it mangled via toString('utf8')
+// gives the browser garbage to gunzip -> Firefox ERR_CONTENT_DECODING_FAILED
+// (the ErsatzTV case: ASP.NET gzips its HTML).
+//
+// The fix has two halves:
+//   (a) accept-encoding: identity upstream, so a well-behaved server sends
+//       an UNCOMPRESSED body.
+//   (b) lpDecodeBody(): a server that ignores (a) and compresses anyway is
+//       decoded here, rewritten as text, and re-sent UNCOMPRESSED with the
+//       Content-Encoding header dropped — the browser then sees plain text
+//       with a correct Content-Length. (We do not re-compress: these are
+//       loopback documents on the device's own network, and a correct
+//       uncompressed response is always valid.)
+//
+// Both are pure and unit-tested in test/run-integration.js [23].
+// ------------------------------------------------------------------ */
+
+// The Content-Encoding values we can decode. 'br' (brotli) and 'zstd' are
+// deliberately absent: Node's zlib has no built-in br/zstd DECODER that is
+// guaranteed present, and a server that compresses with those after being
+// told identity-only is pathological. gzip + deflate cover the real world
+// (ASP.NET/ErsatzTV uses gzip; most stacks do too).
+const LP_DECODABLE = { 'gzip': true, 'x-gzip': true, 'deflate': true };
+
+// True when the response's Content-Encoding names a scheme we can decode.
+function lpCanDecode(headers) {
+    if (!headers || typeof headers !== 'object') return false;
+    const ce = headers['content-encoding'];
+    if (typeof ce !== 'string' || ce === '') return false;
+    // Content-Encoding can be a comma-separated list; we only handle a single
+    // encoding (what real servers send for a document). Anything we cannot
+    // decode -> false (the response is passed through untouched).
+    return LP_DECODABLE[ce.trim().toLowerCase()] === true;
+}
+
+// Decode a body whose Content-Encoding is gzip/x-gzip/deflate. Returns a
+// Buffer of the decoded bytes, or null when the encoding is not decodable
+// (caller then passes the response through untouched). 'deflate' is tried as
+// raw-inflate first (zlib wrapper) then as fallback (some servers send raw
+// deflate without the zlib header); Node's inflateRaw is the permissive one.
+function lpDecodeBody(buf, headers) {
+    if (!Buffer.isBuffer(buf)) return null;
+    if (!lpCanDecode(headers)) return null;
+    const ce = String(headers['content-encoding']).trim().toLowerCase();
+    try {
+        if (ce === 'gzip' || ce === 'x-gzip') {
+            return zlib.gunzipSync(buf);
+        }
+        if (ce === 'deflate') {
+            try { return zlib.inflateSync(buf); }
+            catch (_) { return zlib.inflateRawSync(buf); }
+        }
+    } catch (_) {
+        return null; // undecodable -> caller passes through
+    }
+    return null;
+}
+
+/* ------------------------------------------------------------------ *
+ * 12. Remote browser frontend (UCM_REMOTE=1): serve the SAME ui/ over
+ *     HTTP + a websocket transport, so a LAN desktop browser gets the
+ *     real app (not a pixel stream). NO Electron window is created; the
+ *     SAME registerIpcHandlers + createSessionRuntime + module-level
+ *     snapd/auth logic back it. Additive — the kiosk path (initElectron)
+ *     is untouched; this runs INSTEAD of it when UCM_REMOTE=1.
+ *
+ *     Pieces:
+ *       - a static file server for the repo root (so ui/index.html +
+ *         ../build/... + ../fonts/... all resolve), routing / -> /ui/index.html
+ *       - a websocket endpoint (/ws) carrying the ucmCore invoke/push traffic
+ *       - a loopback reverse proxy (/lp/<n>/...) for the local-pages feature
+ *         (the browser has no <webview>; the UI frames /lp/<n>/ instead, and
+ *         the proxy fetches from the device's localhost so "localhost in the
+ *         app" is preserved without exposing the device's loopback)
+ *       - the ws transport wired to registerIpcHandlers (omitKeymaps: the
+ *         browser has its own keyboard, so the device keymap is irrelevant
+ *         and the first-boot keymap-gated setup step is suppressed) and to
+ *         createSessionRuntime (push -> ws broadcast)
+ *
+ *     LAN-only first cut: binds to the LAN IP (or 0.0.0.0) over plain
+ *     HTTP/WS; the app's local-password gate (auth:login) fronts it. TLS +
+ *     a token are a later increment if the threat model changes.
+ * ------------------------------------------------------------------ */
+function initRemote() {
+    let WebSocketServer;
+    try {
+        // eslint-disable-next-line global-require
+        WebSocketServer = require('ws').WebSocketServer || require('ws').Server;
+    } catch {
+        console.error('UCM_REMOTE=1 but the "ws" package is not available — ' +
+            'is it installed in the production node_modules?');
+        process.exit(1);
+    }
+
+    const ROOT = __dirname;                      // the repo root (ui/, build/ live here)
+    const UI_DIR = path.join(ROOT, 'ui');
+    const PORT = parseInt(process.env.UCM_REMOTE_PORT || '8443', 10);
+    const HOST = process.env.UCM_REMOTE_HOST || '0.0.0.0';
+
+    const MIME = {
+        '.html': 'text/html; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.js': 'application/javascript; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.gif': 'image/gif',
+        '.woff2': 'font/woff2',
+        '.woff': 'font/woff',
+        '.ttf': 'font/ttf',
+        '.ico': 'image/x-icon',
+    };
+
+    // ---- the session runtime: push -> the connected ws client ----------
+    // Single-session model (decided): at most one remote client at a time.
+    // `remoteClient` is the currently-connected websocket (or null).
+    let remoteClient = null;
+    const push = (channel, payload) => {
+        if (remoteClient && remoteClient.readyState === 1 /* OPEN */) {
+            try { remoteClient.send(JSON.stringify({ __push: channel, payload })); }
+            catch { /* a dead socket is cleaned up by its close handler */ }
+        }
+    };
+    const { guard, requireAuth, pushAuthStatus, armInactivity } = createSessionRuntime(push);
+
+    // Seed the local-gate state BEFORE the server accepts any connection. The
+    // ws 'connection' handler pushes statusPayload() immediately on connect; if
+    // session.localInitialized were still its initial false here, that first
+    // push would carry initialized:false and the browser's boot would render the
+    // first-boot setup screen even when a local password already exists (the
+    // stale push can land after — or overwrite — the boot's auth:status request,
+    // which calls detectInitialized() and would report the truth). Detecting at
+    // startup makes the very first push correct, so the gate shows login (not
+    // setup) for an already-initialized device. (The kiosk gets away without
+    // this because it has no connect-time push — its pushAuthStatus only fires
+    // on real auth changes — but the remote frontend pushes on every connect.)
+    detectInitialized();
+
+    // ---- local-page reachability probing (remote mode only) ------------
+    // A direct-load local page that is DOWN (its port is closed) renders the
+    // browser's own connection-refused page inside the iframe and fires 'load'
+    // (NOT 'error') — and the frame is cross-origin, so the renderer cannot
+    // inspect it to tell "down" from "up". So we probe from the SERVER side
+    // (the daemon CAN reach the loopback target) and surface the result to the
+    // renderer through a same-origin endpoint (GET /lp-reach), which the
+    // renderer polls when it renders the local pages. Cached + refreshed on a
+    // slow interval so the probe is cheap; the kiosk path is untouched (this
+    // whole block lives in initRemote).
+    //
+    // url -> { ok: boolean, framed: boolean, ts: number }.
+    //   'ok'     — true when the loopback target answered at all (any HTTP
+    //              response = reachable; a connection error / timeout =
+    //              unreachable). We do NOT care about the status code or body —
+    //              a 404/500 still means the app is UP (and may be showing its
+    //              own error, which is the app's business, not ours).
+    //   'framed' — true when the app BLOCKS being framed by sending a framing-
+    //              blocking response header: X-Frame-Options (DENY/SAMEORIGIN/
+    //              ALLOW-FROM …) or a CSP frame-ancestors directive. The browser
+    //              iframe enforces those (the kiosk's <webview> does not), so a
+    //              'framed' page must be routed through the /lp/<n>/ proxy —
+    //              which strips those headers (lpStripFramingHeaders) — instead
+    //              of being loaded directly. 'framed' is only meaningful when
+    //              'ok' is true; it is false for an unreachable page.
+    //
+    // The probe reads the RESPONSE HEADERS of the app's root (and discards the
+    // body) — one cheap request per page per TTL. This is the hybrid's
+    // zero-config detector: no per-app toggles, the daemon decides from the
+    // app's own headers whether direct load would be blocked.
+    const lpReach = new Map();
+    const LP_PROBE_TTL_MS = 15000;     // re-probe at most every 15s per page
+    const LP_PROBE_TIMEOUT_MS = 2000;  // a dead port should refuse fast; 2s is generous
+
+
+    function probeLocalPage(entry) {
+        return new Promise((resolve) => {
+            let u;
+            try { u = new URL(entry.url); } catch { resolve({ ok: false, framed: false, secure: false }); return; }
+            const isHttps = u.protocol === 'https:';
+            const mod = isHttps ? require('https') : require('http');
+            const port = u.port || (isHttps ? 443 : 80);
+            const req = mod.request({
+                hostname: u.hostname,
+                port,
+                path: '/',
+                method: 'GET',
+                // self-signed loopback certs (Pi-hole, LXD https://127.0.0.1:8443):
+                // the same local-trust decision the kiosk's webview + the proxy
+                // make — the probe must see the app's headers, not a TLS error.
+                rejectUnauthorized: false,
+                timeout: LP_PROBE_TIMEOUT_MS,
+                headers: { host: u.host },
+            }, (ur) => {
+                // ANY response = reachable. Read whether its headers would block
+                // framing, THEN destroy the socket — we never read the body (a
+                // reachability + framing check, not a fetch).
+                const framed = lpBlocksFraming(ur.headers);
+                ur.destroy();
+                req.destroy();
+                // 'secure': the app is https — a browser iframe can never accept
+                // its self-signed cert (no interstitial proceed any more), so the
+                // renderer MUST route it through the proxy (which terminates TLS
+                // and serves plain http). Computed from the URL synchronously;
+                // reported here so the renderer has ONE source of truth.
+                resolve({ ok: true, framed, secure: isHttps });
+            });
+            req.on('error', () => { try { req.destroy(); } catch (_) {} resolve({ ok: false, framed: false, secure: isHttps }); });
+            req.on('timeout', () => { try { req.destroy(); } catch (_) {} resolve({ ok: false, framed: false, secure: isHttps }); });
+            req.end();
+        });
+    }
+    // Probe one entry, honouring the TTL cache. Returns the cached/refreshed
+    // { ok, framed, secure }. Failures are cached too (so a down app isn't
+    // re-probed every call).
+    async function lpReachable(entry) {
+        const now = Date.now();
+        const cached = lpReach.get(entry.url);
+        if (cached && (now - cached.ts) < LP_PROBE_TTL_MS) return cached;
+        const r = await probeLocalPage(entry);
+        lpReach.set(entry.url, { ok: r.ok, framed: r.framed, ts: now });
+        return lpReach.get(entry.url);
+    }
+    // Refresh the whole list in the background (fire-and-forget). Called at
+    // startup and on a slow interval; the endpoint reads the cache.
+    function probeAllLocalPages() {
+        for (const e of localPages) {
+            // bypass the TTL on the explicit refresh so the cache stays warm
+            lpReach.delete(e.url);
+            lpReachable(e).catch(() => {});
+        }
+    }
+    probeAllLocalPages();
+    const lpProbeTimer = setInterval(probeAllLocalPages, LP_PROBE_TTL_MS);
+    if (lpProbeTimer.unref) lpProbeTimer.unref(); // never hold the process open
+
+    // ---- the per-app port proxies (remote mode only) -------------------
+    // One http.Server per local page, bound to 0.0.0.0:<base+idx> (base from
+    // UCM_PROXY_PORT_BASE, default 8550). Each reverse-proxies ALL requests to
+    // that page's loopback target, strips the framing headers, re-points
+    // same-app absolute redirects at the proxy's own host:port, fixes a Blazor
+    // <base href="~/"> in text/html responses, and STREAMS everything else
+    // (no buffering, no gzip decode). WebSocket upgrades are tunnelled to the
+    // app's loopback ws server. This is the replacement for the /lp/<n>/
+    // sub-path proxy: the app sits at the ROOT of its OWN origin, so root-
+    // relative paths just work and each app gets isolated storage. The app's
+    // REAL port is untouched — these are ADDITIONAL origins only the remote
+    // iframe uses. (The /lp/<n>/ proxy still exists during the transition; the
+    // renderer switches to these per-app ports in a later chunk.)
+    const lpProxyServers = new Map();   // idx -> { server, port, entry }
+
+    // The per-app proxy's "app unreachable" page: honest, branded, and
+    // actionable (a Retry hint). Shown when the loopback target refuses the
+    // connection or drops mid-response — the app is down or still starting.
+    // Pure (no DOM), so it is trivially testable.
+    function lpDownPage(name, detail) {
+        const safe = String(detail || '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+        const safeName = String(name || '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+        return '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+            '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+            '<title>UCM \u00b7 ' + safeName + ' unreachable</title></head>' +
+            '<body style="margin:0;font-family:Ubuntu,sans-serif;background:#f7f7f7;color:#111;' +
+            'display:flex;align-items:center;justify-content:center;min-height:100vh;">' +
+            '<div style="max-width:34rem;padding:2rem;text-align:center;">' +
+            '<div style="width:3rem;height:3rem;border-radius:50%;background:#E95420;margin:0 auto 1.25rem;"></div>' +
+            '<h1 style="font-size:1.25rem;font-weight:400;margin:0 0 .5rem;">Can\u2019t reach ' + safeName + '</h1>' +
+            '<p style="color:#666;margin:0 0 1rem;line-height:1.5;">The embedded page did not answer. ' +
+            'The app may still be starting, or it is not running.</p>' +
+            '<p style="color:#888;font-size:.8rem;margin:0 0 1.25rem;word-break:break-word;">' + safe + '</p>' +
+            '<p style="color:#666;font-size:.85rem;margin:0;">Use the <strong>Reload</strong> button in the top bar ' +
+            'to try again once the app is up.</p>' +
+            '</div></body></html>';
+    }
+
+    // Build ONE per-app proxy server for local page `idx` (entry = the page).
+    // Returns the http.Server (not yet listening) or null on a bad URL.
+    function buildLpProxyServer(idx, entry) {
+        let u;
+        try { u = new URL(entry.url); } catch { return null; }
+        const isHttps = u.protocol === 'https:';
+        const mod = isHttps ? require('https') : require('http');
+        const targetPort = u.port || (isHttps ? 443 : 80);
+        // the app's own origin as "host:port" (for same-app redirect detection)
+        const selfOrigin = u.hostname.toLowerCase().replace(/^\[|\]$/g, '') + ':' + targetPort;
+
+        const srv = http.createServer((req, res) => {
+            const opts = {
+                hostname: u.hostname,
+                port: targetPort,
+                path: req.url,
+                method: req.method,
+                // host stays the LOOPBACK host so Host-checking apps keep
+                // working; accept-encoding identity so a well-behaved server
+                // sends an uncompressed body (we only buffer text/html anyway).
+                headers: Object.assign({}, req.headers, { host: u.host, 'accept-encoding': 'identity' }),
+                rejectUnauthorized: false,
+            };
+            const up = mod.request(opts, (ur) => {
+                // strip the framing headers (the app sends XFO / frame-ancestors)
+                lpStripFramingHeaders(ur.headers);
+                // hop-by-hop hygiene (RFC 7230 §6.1): a proxy must not forward
+                // connection/transfer-encoding/keep-alive/upgrade/proxy-*/te/trailer.
+                delete ur.headers.connection;
+                delete ur.headers['transfer-encoding'];
+                delete ur.headers['keep-alive'];
+                delete ur.headers.upgrade;
+                delete ur.headers['proxy-authenticate'];
+                delete ur.headers['proxy-authorization'];
+                delete ur.headers.te;
+                delete ur.headers['trailer'];
+                // same-app absolute redirect -> re-point at the proxy's own
+                // host:port (the browser's view of this app), so the browser
+                // stays on the proxy origin instead of escaping to the app's
+                // real origin (where XFO / frame-ancestors would block the
+                // iframe again — the Home Assistant onboarding case).
+                if (ur.headers.location) {
+                    ur.headers.location = lpRepointLocation(ur.headers.location, req.headers.host, selfOrigin);
+                }
+                const ct = ur.headers['content-type'];
+                const isHtml = typeof ct === 'string' && ct.toLowerCase().includes('text/html');
+                if (!isHtml) {
+                    // STREAM everything that is not HTML (no buffering, no decode)
+                    res.writeHead(ur.statusCode || 502, ur.headers);
+                    ur.pipe(res);
+                    return;
+                }
+                // text/html: buffer ONLY to fix a Blazor <base href="~/"> tag
+                // (the "~" is a server-side root marker the browser resolves
+                // literally -> /~/ under a root origin). Everything else in the
+                // document is left untouched (root-relative paths already work).
+                const chunks = [];
+                ur.on('data', (d) => chunks.push(d));
+                ur.on('end', () => {
+                    let raw = Buffer.concat(chunks);
+                    const headers = Object.assign({}, ur.headers);
+                    // decode a compressed HTML body if the server compressed
+                    // anyway (we asked for identity); rewrite the base tag on
+                    // the TEXT, re-send uncompressed with the encoding dropped.
+                    if (lpCanDecode(headers)) {
+                        const decoded = lpDecodeBody(raw, headers);
+                        if (decoded !== null) {
+                            raw = decoded;
+                            delete headers['content-encoding'];
+                            delete headers['content-length'];
+                        }
+                    }
+                    const body = lpFixBaseTag(raw.toString('utf8'));
+                    delete headers['content-length'];
+                    delete headers['transfer-encoding'];
+                    headers['content-length'] = Buffer.byteLength(body);
+                    res.writeHead(ur.statusCode || 502, headers);
+                    res.end(body);
+                });
+                ur.on('error', (e) => {
+                    if (!res.headersSent) {
+                        res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+                    }
+                    res.end(lpDownPage(entry.name, e.message));
+                });
+            });
+            up.on('error', (e) => {
+                // An honest, branded error page — NOT a bare Node error string
+                // (the user's "random error pages" complaint). The renderer's
+                // /lp-reach fallback card is the primary signal for a down app;
+                // this is the backstop for the window between probe states.
+                if (!res.headersSent) {
+                    res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+                }
+                res.end(lpDownPage(entry.name, e.message));
+            });
+            req.pipe(up);
+        });
+
+        // WebSocket upgrades: tunnel to the app's loopback ws server (the app's
+        // ws endpoint is at the root of its origin, so the path passes through
+        // unchanged). Same relay + socket-driven cleanup as the /lp/ tunnel.
+        srv.on('upgrade', (req, socket, head) => {
+            const opts = {
+                hostname: u.hostname,
+                port: targetPort,
+                path: req.url,
+                headers: Object.assign({}, req.headers, { host: u.host }),
+                rejectUnauthorized: false,
+            };
+            const up = mod.request(opts);
+            up.on('upgrade', (ur, upSocket, upHead) => {
+                const headers = ['HTTP/1.1 ' + ur.statusCode + ' ' + (ur.statusMessage || '')];
+                for (let i = 0; i < ur.rawHeaders.length; i += 2) {
+                    headers.push(ur.rawHeaders[i] + ': ' + ur.rawHeaders[i + 1]);
+                }
+                socket.write(headers.join('\r\n') + '\r\n\r\n');
+                if (upHead && upHead.length) socket.write(upHead);
+                upSocket.pipe(socket);
+                socket.pipe(upSocket);
+            });
+            up.on('response', (ur2) => {
+                const hs = ['HTTP/1.1 ' + ur2.statusCode + ' ' + (ur2.statusMessage || '')];
+                for (let i = 0; i < ur2.rawHeaders.length; i += 2) {
+                    hs.push(ur2.rawHeaders[i] + ': ' + ur2.rawHeaders[i + 1]);
+                }
+                socket.write(hs.join('\r\n') + '\r\n\r\n');
+                ur2.pipe(socket);
+            });
+            up.on('error', () => { socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); });
+            up.end(head && head.length ? head : undefined);
+            socket.on('error', () => { try { up.destroy(); } catch { /* noop */ } });
+            upSocketCleanup(socket, up);
+        });
+
+        return srv;
+    }
+
+    // (Re)sync the per-app proxy servers to the current localPages list: one
+    // server per page at base+idx, binding 0.0.0.0:<port>. Servers for pages
+    // that disappeared are closed. Called at startup and on every
+    // setLocalPages (via the onLocalPagesChanged hook).
+    function resyncLpProxyServers() {
+        const base = lpProxyPortBase();
+        const want = new Set();
+        for (let idx = 0; idx < localPages.length; idx++) {
+            const entry = localPages[idx];
+            const port = lpProxyPortFor(idx, base);
+            want.add(idx);
+            const existing = lpProxyServers.get(idx);
+            if (existing && existing.entry && existing.entry.url === entry.url && existing.port === port) {
+                continue; // unchanged: keep the running server
+            }
+            // stop a stale server for this idx (url or port changed)
+            if (existing) {
+                try { existing.server.close(); } catch { /* noop */ }
+                lpProxyServers.delete(idx);
+            }
+            const srv = buildLpProxyServer(idx, entry);
+            if (!srv) {
+                // bad url: no server. The probe will report it down; /lp-reach
+                // still reports the intended proxyPort (base+idx) + proxyReady
+                // false so the renderer has an honest target.
+                console.log('UCM per-app proxy: page "' + entry.name + '" (idx ' + idx + ') has an unparseable url — no proxy server');
+                continue;
+            }
+            const rec = { server: srv, port, entry };
+            lpProxyServers.set(idx, rec);
+            srv.on('error', (e) => {
+                // a bind failure (port taken) must not kill the frontend; log
+                // and drop the record so a later resync can retry. /lp-reach
+                // then reports proxyReady:false for this page.
+                console.error('UCM per-app proxy port ' + port + ' (page "' + entry.name + '") error:', e.message);
+                lpProxyServers.delete(idx);
+            });
+            srv.on('listening', () => {
+                console.log('UCM per-app proxy: page "' + entry.name + '" -> http://' + HOST + ':' + port + '/ (app ' + entry.url + ')');
+            });
+            try {
+                srv.listen(port, HOST);
+            } catch (e) {
+                console.error('UCM per-app proxy port ' + port + ' (page "' + entry.name + '") listen failed:', e.message);
+                lpProxyServers.delete(idx);
+            }
+        }
+        // close servers for pages that were removed
+        for (const [idx, rec] of lpProxyServers) {
+            if (!want.has(idx)) {
+                try { rec.server.close(); } catch { /* noop */ }
+                lpProxyServers.delete(idx);
+            }
+        }
+    }
+    resyncLpProxyServers();
+    // re-sync whenever the local-pages list changes (setLocalPages hook)
+    onLocalPagesChanged = resyncLpProxyServers;
+
+    // ---- the ws transport: register -> a request router ----------------
+    // The browser's preload.js sends { __call: id, channel, args } and gets
+    // back { __call: id, ok, result|error } — the SAME { ok, result|error }
+    // envelope guard() produces, so the renderer's invoke() unwraps it
+    // identically to the ipcRenderer path.
+    const handlers = {};
+    const transport = {
+        register: (channel, fn) => { handlers[channel] = fn; },
+        push,
+        onActivity: (fn) => { activityHandler = fn; },
+    };
+    let activityHandler = null;
+
+    // omitKeymaps: the browser has its own keyboard; the device's ubuntu-frame
+    // keymap is irrelevant, and suppressing the channels also makes the
+    // first-boot keymap-gated setup step unreachable (the UI's loadSetupKeymap()
+    // catch path skips the layout step on error — the existing fallback).
+    registerIpcHandlers(
+        { guard, requireAuth, pushAuthStatus, armInactivity, session, transport },
+        { omitKeymaps: true },
+    );
+
+    // ---- the static file server ----------------------------------------
+    const server = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://localhost');
+        let pathname = decodeURIComponent(u.pathname);
+
+        // local-page reachability (remote mode): the renderer polls this
+        // (same-origin) to tell a DOWN local page from an up one — the iframe
+        // alone can't (a dead port fires 'load' with the browser's error page,
+        // cross-origin and unreadable). Returns the cached probe result per
+        // page, indexed like the localPages list.
+        if (pathname === '/lp-reach') {
+            const out = [];
+            const base = lpProxyPortBase();
+            for (let i = 0; i < localPages.length; i++) {
+                const e = localPages[i];
+                const c = lpReach.get(e.url);
+                // 'framed' tells the renderer whether this page must be routed
+                // through a proxy (which strips the framing headers) instead of
+                // being loaded directly. null until probed.
+                // 'proxyPort' is the per-app port proxy's port for this page:
+                // base + idx, ALWAYS reported (a pure function of the index), so
+                // the renderer can point a framed page's iframe at
+                // http://<device>:<proxyPort>/ even before/independently of the
+                // bind state. 'proxyReady' says whether a server ACTUALLY bound
+                // that port (false on a bind failure / bad url) — the renderer
+                // uses proxyPort regardless; if it isn't ready the iframe shows
+                // an honest connection error (or the reachable=false fallback
+                // card), never a confusing 'not found'.
+                const rec = lpProxyServers.get(i);
+                out.push({
+                    name: e.name, url: e.url,
+                    reachable: c ? c.ok : null,
+                    framed: c ? !!c.framed : null,
+                    // 'secure': the app is https — a browser iframe can never
+                    // accept its self-signed cert, so the renderer routes it
+                    // through the proxy REGARDLESS of the framing verdict.
+                    // Computed from the URL (never null — the renderer can act
+                    // on it before the first probe lands).
+                    secure: lpShouldProxy(e.url),
+                    proxyPort: lpProxyPortFor(i, base),
+                    proxyReady: !!rec,
+                });
+            }
+            res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ pages: out }));
+            return;
+        }
+
+        // route / -> /ui/index.html via a REDIRECT (not an internal rewrite):
+        // the browser's URL becomes /ui/index.html, so the page's RELATIVE
+        // refs (app.css, app.js, ../build/..., and the injected bridge scripts)
+        // all resolve against /ui/ correctly. An internal rewrite would keep the
+        // URL at / and break every relative path.
+        if (pathname === '/') {
+            res.writeHead(302, { Location: '/ui/index.html' });
+            res.end();
+            return;
+        }
+
+        // serve from the repo root (so ../build/... and ../fonts/... resolve)
+        const filePath = path.normalize(path.join(ROOT, pathname));
+        if (!filePath.startsWith(ROOT)) { res.writeHead(403); res.end('forbidden'); return; }
+        fs.stat(filePath, (err, st) => {
+            if (err || !st.isFile()) { res.writeHead(404); res.end('not found'); return; }
+            const ext = path.extname(filePath).toLowerCase();
+            // The remote frontend needs the browser bridge injected: the kiosk
+            // loads preload.js via Electron's webPreferences (no script tag),
+            // but a browser has no preload — so we inject the shared factory +
+            // the ws bridge before app.js. The kiosk's index.html is untouched.
+            if (filePath === path.join(UI_DIR, 'index.html')) {
+                fs.readFile(filePath, 'utf8', (e, html) => {
+                    if (e) { res.writeHead(500); res.end('read error'); return; }
+                    const inject = '<script src="ucm-core-api.js"></script>\n' +
+                        '<script src="remote-bridge.js"></script>\n';
+                    html = html.replace('<script src="app.js"></script>', inject + '<script src="app.js"></script>');
+                    // DIRECT-LOAD local pages: the remote frontend frames each
+                    // local page at its REAL origin (http://<device-host>:<port>,
+                    // rewritten from loopback by the renderer). That origin is
+                    // CROSS-ORIGIN to the remote frontend, so the page's CSP
+                    // (default-src 'self', no frame-src) would REFUSE to frame it
+                    // -> a blank iframe. Relax the CSP for the remote frontend
+                    // ONLY (the kiosk's index.html is untouched): add a frame-src
+                    // allowing the device's own host on any port (the local pages
+                    // live there). We derive the host from the request so it works
+                    // on any LAN address / port the browser used. http AND https
+                    // are allowed (a local page may be https, e.g. LXD's
+                    // self-signed 8443). The port wildcard is valid CSP.
+                    const reqHost = (req.headers.host || '').split(':')[0] || 'localhost';
+                    html = html.replace(
+                        /content="default-src 'self';/,
+                        'content="default-src \'self\'; frame-src \'self\' http://' + reqHost + ':* https://' + reqHost + ':*;',
+                    );
+                    res.writeHead(200, { 'Content-Type': MIME['.html'] });
+                    res.end(html);
+                });
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+            fs.createReadStream(filePath).pipe(res);
+        });
+    });
+
+    // ---- the websocket endpoint ----------------------------------------
+    // noServer: true — the upgrade routing is done EXPLICITLY below (one
+    // ordered 'upgrade' listener), NOT by handing the server to the ws
+    // library. Reason (the ErsatzTV bug): a WebSocketServer created with
+    // { server } registers its OWN 'upgrade' listener at construction time,
+    // BEFORE the local-page tunnel listener below is registered. On EVERY
+    // upgrade it calls handleUpgrade(), whose shouldHandle() path check
+    // fails for a non-/ws path and aborts the handshake with a bare 400 —
+    // destroying the socket before the tunnel listener ever runs. That made
+    // the /lp/<n>/ ws tunnel dead code: every local-page WebSocket (ErsatzTV
+    // is a Blazor Server app — its whole UI runs over a SignalR WebSocket at
+    // /_blazor) got a 400 and its circuit never connected (the app's own
+    // "may no longer respond" error + the stuck loading bar, and a reconnect
+    // storm through the frontend). With noServer we own the routing:
+    // /ws -> the UCM session, /lp/<n>/... -> the app's ws tunnel.
+    const wss = new WebSocketServer({ noServer: true });
+    wss.on('connection', (ws) => {
+        // single session: a new connection REPLACES the old one (the kiosk is
+        // single-user; a second browser takes over rather than racing).
+        if (remoteClient && remoteClient !== ws) {
+            try { remoteClient.close(4000, 'replaced by a new remote session'); } catch { /* noop */ }
+        }
+        remoteClient = ws;
+        // greet with the current auth status + the remote flag (the UI reads
+        // it to suppress the keymap-gated setup step and to frame local pages
+        // through the proxy).
+        const sendStatus = () => {
+            if (ws.readyState === 1) {
+                ws.send(JSON.stringify({ __push: 'auth-status-changed', payload: statusPayload() }));
+                ws.send(JSON.stringify({ __remote: true }));
+            }
+        };
+        sendStatus();
+        ws.on('message', (data) => {
+            let msg;
+            try { msg = JSON.parse(data.toString()); } catch { return; }
+            if (msg.__call) {
+                const fn = handlers[msg.channel];
+                Promise.resolve()
+                    .then(() => {
+                        if (!fn) throw new Error('unknown channel: ' + msg.channel);
+                        return fn(null, ...(msg.args || []));
+                    })
+                    .then((env) => {
+                        if (ws.readyState === 1) ws.send(JSON.stringify({ __call: msg.__call, ...env }));
+                    })
+                    .catch((e) => {
+                        if (ws.readyState === 1) ws.send(JSON.stringify({ __call: msg.__call, ok: false, error: String((e && e.message) || e) }));
+                    });
+            } else if (msg.__activity) {
+                // the activity beacon: re-arm the inactivity watchdog
+                if (activityHandler) activityHandler();
+            }
+        });
+        ws.on('close', () => { if (remoteClient === ws) remoteClient = null; });
+        ws.on('error', () => { /* the close handler cleans up */ });
+    });
+
+    // ---- the ONE upgrade router (ordered: /ws first, then /lp/<n>/) -----
+    // Both websocket endpoints are routed here explicitly (the wss is
+    // noServer — see above). Order matters and is the whole point: the
+    // /ws session claim comes FIRST, the local-page tunnel second, and
+    // neither can abort a handshake belonging to the other. (The old
+    // arrangement — a ws-library listener attached to the server plus a
+    // separate tunnel listener — let the library's path check 400 every
+    // /lp/ upgrade before the tunnel ran; that is the ErsatzTV bug.)
+    server.on('upgrade', (req, socket, head) => {
+        const u = new URL(req.url, 'http://localhost');
+        // (a) the UCM session endpoint
+        if (u.pathname === '/ws') {
+            wss.handleUpgrade(req, socket, head, (ws) => {
+                wss.emit('connection', ws, req);
+            });
+            return;
+        }
+        // (b) anything else: the main server serves ONLY the /ws session
+        // endpoint. A local page's own websocket is tunnelled by its PER-APP
+        // PORT PROXY server (buildLpProxyServer), not here — so an upgrade
+        // that is not /ws is rejected. (The old /lp/<n>/ tunnel lived here;
+        // it is dead code now that framed apps load through their per-app
+        // port.)
+        socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
+    });
+
+    // Tear the tunnel down when EITHER socket ends: the client socket's
+    // 'close' destroys the upstream request (and its socket), the upstream
+    // socket's 'close' ends the client socket. (The ws library closes its
+    // side cleanly on a normal close frame, so both directions get their
+    // signal.)
+    function upSocketCleanup(clientSocket, upRequest) {
+        clientSocket.on('close', () => { try { upRequest.destroy(); } catch { /* noop */ } });
+        // the upstream raw socket: found via the request's socket once connected
+        upRequest.on('socket', (s) => {
+            s.on('close', () => { try { clientSocket.end(); } catch { /* noop */ } });
+        });
+    }
+
+    server.listen(PORT, HOST, () => {
+        console.log('UCM remote frontend listening on http://' + HOST + ':' + PORT + '/  (ws: /ws)');
+        // arm the watchdog for the remote session like the kiosk does
+        ipfwdApplyPref();
+    });
+    server.on('error', (e) => {
+        console.error('UCM remote server error:', e.message);
+        process.exit(1);
+    });
+
+    return { server, wss };
+}
+
+// Entry point: UCM_REMOTE=1 boots the remote browser frontend (no Electron
+// window); otherwise the kiosk window. Mutually exclusive — the remote mode
+// is a LAN-only alternative frontend, not an addition to the kiosk.
+if (process.env.UCM_REMOTE === '1') {
+    try { initRemote(); } catch (e) { process.__ucmRemoteErr = e; throw e; }
+} else {
+    try { initElectron(); } catch (e) { process.__ucmWireErr = e; }
+}
+
