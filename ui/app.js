@@ -201,6 +201,7 @@ const state = {
     users: [],
     sessionTick: null,
     dashPoll: null,
+    lpReachPoll: null, // BUG A FIX: the local-page reachability poll handle
 };
 
 const VIEWS = ['dashboard', 'network', 'snaps', 'interfaces', 'settings', 'system'];
@@ -284,6 +285,7 @@ function enterApp() {
     startCpuPoll();
     startNetPoll();
     startNetDevicePoll();
+    startLpReachPoll(); // BUG A FIX: keep the local-page reach verdicts live
     // SYSTEM snaps = model-assertion-declared (top-level `base` +
     // gadget/kernel/snapd/os entries), NOT the /v2/snaps type field
     // (round 46b, user-corrected). Dashboard's sys:info already fetched
@@ -315,6 +317,7 @@ function exitApp() {
     stopCpuPoll();
     stopNetPoll();
     stopNetDevicePoll();
+    stopLpReachPoll(); // BUG A FIX
     $('#setupPassword').value = '';
     $('#setupConfirm').value = '';
     $('#loginPassword').value = '';
@@ -1039,6 +1042,33 @@ function startNetDevicePoll() {
 }
 function stopNetDevicePoll() {
     if (state.netDevicePoll) { clearInterval(state.netDevicePoll); state.netDevicePoll = null; }
+}
+
+/* BUG A FIX: the local-page reachability poll. checkReach() used to run ONCE
+ * per renderLocalPages() — a transient probe failure (the app still starting,
+ * a slow first response) stuck the "Can't reach" fallback forever, because
+ * renderLocalPages only re-runs when the localPages LIST changes. This poll
+ * re-checks /lp-reach every 5s while the console is open, so a page that comes
+ * up (or goes down) is reflected without a manual reload. The daemon's probe
+ * cache has a 15s TTL, so 5s is a safe cadence (at most 3 reads per cache
+ * refresh). Started in enterApp, stopped in exitApp (same pattern as the
+ * dashboard/cpu/net polls). */
+function startLpReachPoll() {
+    stopLpReachPoll();
+    if (!window.ucmRemote) return; // kiosk mode: no /lp-reach, no iframes
+    state.lpReachPoll = setInterval(() => {
+        if (!state.authenticated) return;
+        const pages = state.localPages || [];
+        for (let i = 0; i < pages.length; i++) {
+            const view = document.getElementById('view-lp-' + i);
+            if (!view || view.classList.contains('ucm-hidden')) continue;
+            const fn = view.__ucmLpCheckReach;
+            if (typeof fn === 'function') fn();
+        }
+    }, 5000);
+}
+function stopLpReachPoll() {
+    if (state.lpReachPoll) { clearInterval(state.lpReachPoll); state.lpReachPoll = null; }
 }
 async function sampleNet() {
     try {
@@ -4017,7 +4047,17 @@ function renderLocalPages() {
         // proxied from the FIRST paint — lpFrameSrc computes it from the URL,
         // no probe needed. guestSrc tracks the CURRENT src so the fallback
         // URL + retry use the right one.
-        let guestSrc = remote ? lpFrameSrc(e.url, null, lpIndex, null, lpShouldProxy(e.url)) : e.url;
+        // BUG B FIX: route EVERY remote page through its per-app proxy from
+        // the FIRST paint. The old hybrid (direct load unless framed/secure)
+        // broke the framed=false AND secure=false pages: AdGuard/Plex 302-
+        // redirect to loopback hosts the LAN browser can't resolve, and
+        // fabrica's SPA derives its API base from window.location (the proxy
+        // origin, not the app's). The per-app proxy already strips framing
+        // headers AND re-points same-app redirects (lpRepointLocation), so it
+        // is the correct universal target. proxyPort is always reported by
+        // the daemon (base + idx); if the port isn't bound the iframe shows an
+        // honest connection error, never a confusing 'not found'.
+        let guestSrc = remote ? lpFrameSrc(e.url, true, lpIndex, null, true) : e.url;
         // load-lifecycle flags (the fallback + toast logic below drives them)
         let lpFailed = false;
         let lpToasted = false;   // fire the unreachable toast at most once per render
@@ -4069,7 +4109,9 @@ function renderLocalPages() {
         // registered on the view element so the shared topbar handler can find
         // it without closing over a stale list. (The kiosk path never reads
         // it; the topbar button is remote-only.)
-        if (remote) view.__ucmLpReload = lpReload;
+        if (remote) {
+            view.__ucmLpReload = lpReload;
+        }
         // REMOTE: the explicit Reload control for the embedded page lives in
         // the TOP BAR (next to the clock — updateTopbarLpReload), not floating
         // over the guest: the old floating button overlaid page content and
@@ -4116,8 +4158,14 @@ function renderLocalPages() {
                     // (base + idx); proxyReady says whether it actually bound
                     // (if not, the iframe shows an honest connection error,
                     // not 'not found').
-                    if (mine.framed === true || mine.secure === true) {
-                        const proxySrc = lpFrameSrc(e.url, true, lpIndex, mine.proxyPort, mine.secure);
+                    // BUG B FIX: routing is now uniform (every page proxies
+                    // from first paint), so there is no direct->proxy swap to
+                    // do. The proxyPort from the daemon is the SAME port the
+                    // initial guestSrc already targets (base + idx). We keep
+                    // the verdict fields for diagnostics but no longer switch
+                    // the iframe src here.
+                    if (mine.proxyPort) {
+                        const proxySrc = lpFrameSrc(e.url, true, lpIndex, mine.proxyPort, true);
                         if (guestSrc !== proxySrc) {
                             guestSrc = proxySrc;
                             wv.setAttribute('src', proxySrc);
@@ -4145,6 +4193,10 @@ function renderLocalPages() {
                 }).catch(() => { /* the probe endpoint is best-effort */ });
             };
             checkReach();
+            // BUG A FIX: expose checkReach so the global reach poll can drive
+            // it (the poll walks the visible lp views and calls this). Must be
+            // AFTER the const checkReach declaration (temporal dead zone).
+            view.__ucmLpCheckReach = checkReach;
             // a genuine iframe 'error' (rare, but e.g. a refused DNS) still counts
             wv.addEventListener('error', () => {
                 lpFailed = true;

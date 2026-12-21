@@ -3000,10 +3000,10 @@ function ok(name, cond, extra = '') {
         ok('https routing: lpFrameSrc takes a secure arg and proxies on framed OR secure',
             /function lpFrameSrc\(url, framed, lpIndex, proxyPort, secure\)/.test(appSrc)
             && /if \(framed === true \|\| secure === true\)/.test(appSrc));
-        ok('https routing: the initial iframe src already considers secure (no probe wait)',
-            /lpFrameSrc\(e\.url, null, lpIndex, null, lpShouldProxy\(e\.url\)\)/.test(appSrc));
-        ok('https routing: checkReach routes on framed OR secure',
-            /if \(mine\.framed === true \|\| mine\.secure === true\)/.test(appSrc));
+        ok('https routing: the initial iframe src proxies EVERY page (uniform, no probe wait)',
+            /lpFrameSrc\(e\.url, true, lpIndex, null, true\)/.test(appSrc));
+        ok('https routing: checkReach uses proxyPort (uniform proxy, no framed/secure gate)',
+            /if \(mine\.proxyPort\)/.test(appSrc));
         ok('https routing: the daemon reports secure in /lp-reach (never null)',
             /secure: lpShouldProxy\(e\.url\)/.test(fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8')));
         ok('https routing: the renderer mirrors lpShouldProxy (protocol check)',
@@ -3108,6 +3108,68 @@ function ok(name, cond, extra = '') {
             process.env.UCM_STATE_DIR = oldState;
             try { fs.rmSync(tlsState, { recursive: true, force: true }); } catch { /* noop */ }
         }
+    }
+
+    console.log('\n[28] embedded-page routing: uniform proxy + reach polling (Bug A + Bug B)');
+    // Bug B: EVERY remote page routes through its per-app proxy from the first
+    // paint (no direct-load hybrid). Bug A: the reach verdict is polled every 5s
+    // while the console is open (a transient probe failure no longer sticks).
+    {
+        const appSrc = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
+        const srcMain = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+
+        // --- Bug B: uniform proxy routing ---
+        ok('B: the initial guestSrc proxies EVERY page (lpFrameSrc with framed=true, secure=true)',
+            /lpFrameSrc\(e\.url, true, lpIndex, null, true\)/.test(appSrc));
+        ok('B: checkReach uses proxyPort (not framed/secure) for the routing target',
+            /if \(mine\.proxyPort\)/.test(appSrc)
+            && /lpFrameSrc\(e\.url, true, lpIndex, mine\.proxyPort, true\)/.test(appSrc));
+        ok('B: the old framed/secure routing gate is GONE from checkReach',
+            appSrc.indexOf('mine.framed === true || mine.secure === true') === -1);
+        ok('B: lpFrameSrc still takes the framed/secure args (signature unchanged)',
+            /function lpFrameSrc\(url, framed, lpIndex, proxyPort, secure\)/.test(appSrc));
+
+        // --- Bug A: reach polling ---
+        ok('A: startLpReachPoll/stopLpReachPoll helpers exist',
+            /function startLpReachPoll\(\)/.test(appSrc) && /function stopLpReachPoll\(\)/.test(appSrc));
+        ok('A: the poll interval is 5000ms',
+            appSrc.indexOf('state.lpReachPoll = setInterval') !== -1 && appSrc.indexOf('5000)') !== -1);
+        ok('A: the poll walks visible lp views and calls __ucmLpCheckReach',
+            /view-lp-/.test(appSrc) && /__ucmLpCheckReach/.test(appSrc));
+        ok('A: checkReach is exposed on the view element (__ucmLpCheckReach)',
+            /view\.__ucmLpCheckReach = checkReach/.test(appSrc));
+        ok('A: startLpReachPoll is called in enterApp',
+            /startLpReachPoll\(\); \/\/ BUG A FIX/.test(appSrc));
+        ok('A: stopLpReachPoll is called in exitApp',
+            /stopLpReachPoll\(\); \/\/ BUG A FIX/.test(appSrc));
+        ok('A: lpReachPoll is in the state object',
+            /lpReachPoll: null/.test(appSrc));
+        ok('A: the poll is remote-only (guards on window.ucmRemote)',
+            /if \(!window\.ucmRemote\) return; \/\/ kiosk mode/.test(appSrc));
+
+        // --- Bug B support: probe timeout bumped ---
+        ok('B: the probe timeout is 3000ms (was 2000ms)',
+            /LP_PROBE_TIMEOUT_MS = 3000/.test(srcMain));
+
+        // --- Mixed-content fix: lpRepointLocation upgrades http->https ---
+        ok('C: lpRepointLocation takes a targetProtocol arg',
+            /function lpRepointLocation\(loc, reqHost, selfOrigin, targetProtocol\)/.test(srcMain));
+        ok('C: the protocol upgrade http->https is present',
+            /targetProtocol === 'https:' && lu\.protocol === 'http:'/.test(srcMain)
+            && /lu\.protocol = 'https:'/.test(srcMain));
+        ok('C: the call site passes the proxy protocol',
+            /const proxyProto = serverOptions \? 'https:' : 'http:'/.test(srcMain)
+            && /lpRepointLocation\(ur\.headers\.location, req\.headers\.host, selfOrigin, proxyProto\)/.test(srcMain));
+        // Functional: a loopback http redirect IS upgraded when targetProtocol is https
+        ok('C: lpRepointLocation upgrades http->https for a loopback redirect',
+            m.lpRepointLocation('http://127.0.0.1:32400/web/index.html', 'device:8554', '127.0.0.1:32400', 'https:')
+                === 'https://device:8554/web/index.html');
+        ok('C: lpRepointLocation leaves http alone when targetProtocol is http',
+            m.lpRepointLocation('http://127.0.0.1:32400/web/index.html', 'device:8554', '127.0.0.1:32400', 'http:')
+                === 'http://device:8554/web/index.html');
+        ok('C: lpRepointLocation does NOT upgrade a non-loopback redirect',
+            m.lpRepointLocation('http://evil.example.com/x', 'device:8554', '127.0.0.1:32400', 'https:')
+                === 'http://evil.example.com/x');
     }
 
     console.log(`\n================= ${passed} passed, ${failed} failed =================`);

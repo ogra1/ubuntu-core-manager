@@ -4768,7 +4768,7 @@ function lpShouldProxy(url) {
 // browser's view of this app), keeping path/query/hash. A redirect to a
 // GENUINELY different origin (a CDN, another host, another port) is left
 // alone. `selfOrigin` is the app's own origin as "host:port". Pure.
-function lpRepointLocation(loc, reqHost, selfOrigin) {
+function lpRepointLocation(loc, reqHost, selfOrigin, targetProtocol) {
     if (typeof loc !== 'string' || loc === '' || typeof reqHost !== 'string' || reqHost === '') return loc;
     if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(loc)) return loc;  // not scheme-qualified: leave it
     try {
@@ -4779,8 +4779,20 @@ function lpRepointLocation(loc, reqHost, selfOrigin) {
         const selfPort = (typeof selfOrigin === 'string' && selfOrigin) ? selfOrigin.split(':')[1] : null;
         if (LOCAL_PAGE_HOSTS.includes(h) && selfPort && port === selfPort) {
             // yes: re-point it at the proxy's own host:port (the browser's
-            // view of this app), preserving protocol/path/query/hash.
+            // view of this app), preserving path/query/hash.
             lu.host = reqHost;
+            // MIXED-CONTENT FIX: upgrade http -> https when the proxy serves
+            // TLS. The app's redirect is http:// (its real origin), but the
+            // browser's iframe is on an https console — an http:// redirect
+            // target is MIXED CONTENT and the browser BLOCKS it (blank page).
+            // The proxy serves TLS with the same leaf cert (SAN is host-based,
+            // covers every port), so https://<reqHost> is valid and trusted.
+            if (targetProtocol === 'https:' && lu.protocol === 'http:') {
+                lu.protocol = 'https:';
+                // https default port is 443; if the URL had no explicit port
+                // (or had :80), drop it so the browser uses the default.
+                if (lu.port === '80' || lu.port === '') lu.host = reqHost;
+            }
             return lu.toString();
         }
     } catch { /* unparseable: leave it alone */ }
@@ -4986,7 +4998,11 @@ function initRemote() {
     // app's own headers whether direct load would be blocked.
     const lpReach = new Map();
     const LP_PROBE_TTL_MS = 15000;     // re-probe at most every 15s per page
-    const LP_PROBE_TIMEOUT_MS = 2000;  // a dead port should refuse fast; 2s is generous
+    // BUG B support: 3s (was 2s) — a slow-but-alive app (fabrica's Go backend
+    // on a cold start, Plex's web UI) should not be marked unreachable on a
+    // transient delay. A genuinely dead port still refuses in <100ms, so the
+    // extra second only helps the slow-start case.
+    const LP_PROBE_TIMEOUT_MS = 3000;
 
 
     function probeLocalPage(entry) {
@@ -5152,7 +5168,11 @@ function initRemote() {
                 // real origin (where XFO / frame-ancestors would block the
                 // iframe again — the Home Assistant onboarding case).
                 if (ur.headers.location) {
-                    ur.headers.location = lpRepointLocation(ur.headers.location, req.headers.host, selfOrigin);
+                    // Pass the proxy's own protocol so a re-pointed redirect
+                    // is upgraded http->https (mixed-content fix: the browser
+                    // blocks http:// targets under an https console).
+                    const proxyProto = serverOptions ? 'https:' : 'http:';
+                    ur.headers.location = lpRepointLocation(ur.headers.location, req.headers.host, selfOrigin, proxyProto);
                 }
                 const ct = ur.headers['content-type'];
                 const isHtml = typeof ct === 'string' && ct.toLowerCase().includes('text/html');
