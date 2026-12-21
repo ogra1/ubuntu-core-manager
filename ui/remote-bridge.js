@@ -53,11 +53,23 @@
     const subs = new Map();
     let ws = null;
     let remoteFlag = false;
+    // Ready-gate: resolves when the ws is OPEN (and is re-armed on every
+    // reconnect). invoke() AWAITS this instead of rejecting hard when the
+    // socket isn't open yet — under HTTPS the wss handshake (TLS) is slower
+    // than the boot's first core.auth.status() call, which would otherwise
+    // race ahead and throw 'remote connection not open' (the boot catch then
+    // leaves the gate on the keymap step). The kiosk's ipcRenderer.invoke is
+    // always available; this makes the remote bridge behave the same.
+    let openResolve = null;
+    let openPromise = new Promise((r) => { openResolve = r; });
+    const armOpen = () => { openPromise = new Promise((r) => { openResolve = r; }); };
+    const whenOpen = () => openPromise;
 
     const connect = () => {
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         ws = new WebSocket(proto + '//' + location.host + '/ws');
 
+        ws.onopen = () => { if (openResolve) { const r = openResolve; openResolve = null; r(); } };
         ws.onmessage = (ev) => {
             let msg;
             try { msg = JSON.parse(ev.data); } catch { return; }
@@ -81,7 +93,9 @@
             // Reject all in-flight requests (the session dropped).
             pending.forEach(({ reject }) => reject(new Error('remote connection closed')));
             pending.clear();
-            // Reconnect after a short delay (the frontend may be restarting).
+            // Re-arm the ready-gate + reconnect after a short delay (the
+            // frontend may be restarting).
+            armOpen();
             setTimeout(connect, 1500);
         };
         ws.onerror = () => { /* onclose handles the retry */ };
@@ -89,7 +103,7 @@
 
     // ---- the transport the factory consumes -------------------------------
     const invoke = (channel) => (...args) =>
-        new Promise((resolve, reject) => {
+        whenOpen().then(() => new Promise((resolve, reject) => {
             if (!ws || ws.readyState !== WebSocket.OPEN) {
                 reject(new Error('remote connection not open'));
                 return;
@@ -97,7 +111,7 @@
             const id = 'r' + (++seq);
             pending.set(id, { resolve, reject });
             ws.send(JSON.stringify({ __call: id, channel, args }));
-        });
+        }));
 
     const on = (event, cb) => {
         if (!subs.has(event)) subs.set(event, new Set());

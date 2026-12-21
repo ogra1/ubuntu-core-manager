@@ -190,6 +190,10 @@ function makeTlsApp() {
     // --- the REAL remote frontend ---
     process.env.UCM_REMOTE = '1';
     process.env.UCM_REMOTE_PORT = String(REMOTE_PORT);
+    // the onboarding server defaults to PORT+1, which collides with the
+    // TLS stub app port (TLS_APP_PORT) in this harness — pin it elsewhere.
+    const ONBOARD_PORT = 18790;
+    process.env.UCM_REMOTE_ONBOARD_PORT = String(ONBOARD_PORT);
     process.env.UCM_REMOTE_HOST = '127.0.0.1';
     require(path.join(ROOT, 'main.js'));
     await sleep(400);
@@ -197,6 +201,11 @@ function makeTlsApp() {
     // --- browser ---
     const browser = await puppeteer.launch({
         headless: 'shell',
+        // ignoreHTTPSErrors: the remote frontend now serves HTTPS with a
+        // LOCAL self-signed CA (ensureTlsMaterial), and the Pi-hole stub is
+        // self-signed too. The harness trusts both (this is a test harness,
+        // not a browser a user would trust a CA in).
+        ignoreHTTPSErrors: true,
         args: ['--no-sandbox', '--disable-dev-shm-usage'],
     });
     const page = await browser.newPage();
@@ -205,7 +214,10 @@ function makeTlsApp() {
     page.on('requestfailed', (r) => errors.push('requestfailed: ' + r.url() + ' ' + (r.failure() && r.failure().errorText)));
     page.on('response', (r) => { if (r.status() >= 400) errors.push('http ' + r.status() + ': ' + r.url()); });
 
-    await page.goto('http://127.0.0.1:' + REMOTE_PORT + '/', { waitUntil: 'networkidle2' });
+    // the remote frontend serves HTTPS when TLS material exists (it does —
+    // openssl is present, ensureTlsMaterial generated a local CA + leaf in the
+    // fresh STATE dir). goto https; ignoreHTTPSErrors trusts the local CA.
+    await page.goto('https://127.0.0.1:' + REMOTE_PORT + '/', { waitUntil: 'networkidle2' });
 
 
     // first boot: CREATE the local password through the real setup gate
@@ -241,11 +253,11 @@ function makeTlsApp() {
             const f = document.querySelector('#view-lp-0 iframe');
             return f ? f.getAttribute('src') : '';
         });
-        if (iframeSrc === 'http://127.0.0.1:' + PROXY_BASE + '/') break;
+        if (iframeSrc === 'https://127.0.0.1:' + PROXY_BASE + '/') break;
         await sleep(250);
     }
     ok('the iframe is swapped to the per-app proxy port (framed=true)',
-        iframeSrc === 'http://127.0.0.1:' + PROXY_BASE + '/', iframeSrc);
+        iframeSrc === 'https://127.0.0.1:' + PROXY_BASE + '/', iframeSrc);
 
     // debug dump if the frame never appears
     if (!page.frames().some((f) => f.url().includes(':' + PROXY_BASE + '/'))) {
@@ -355,15 +367,15 @@ function makeTlsApp() {
             const f = document.querySelector('#view-lp-1 iframe');
             return f ? f.getAttribute('src') : '';
         });
-        if (tlsSrc === 'http://127.0.0.1:' + (PROXY_BASE + 1) + '/?r=' || tlsSrc.startsWith('http://127.0.0.1:' + (PROXY_BASE + 1) + '/')) break;
+        if (tlsSrc === 'https://127.0.0.1:' + (PROXY_BASE + 1) + '/?r=' || tlsSrc.startsWith('https://127.0.0.1:' + (PROXY_BASE + 1) + '/')) break;
         await sleep(250);
     }
     ok('the https app is proxied from the first paint (no cert interstitial)',
-        tlsSrc.startsWith('http://127.0.0.1:' + (PROXY_BASE + 1) + '/'), tlsSrc);
+        tlsSrc.startsWith('https://127.0.0.1:' + (PROXY_BASE + 1) + '/'), tlsSrc);
     // THE PATH SURVIVES: the deep link /admin/ must land on the proxy's
     // /admin/ (the old hardcoded '/' showed Pi-hole's root 404)
     ok('the proxy src keeps the URL path (the /admin/ deep link survives)',
-        tlsSrc === 'http://127.0.0.1:' + (PROXY_BASE + 1) + '/admin/', tlsSrc);
+        tlsSrc === 'https://127.0.0.1:' + (PROXY_BASE + 1) + '/admin/', tlsSrc);
     // the proxy terminated TLS: the frame renders the app's DASHBOARD (not
     // the root 404) over plain http
     let tlsFrameOk = false;
@@ -386,6 +398,27 @@ function makeTlsApp() {
     const brand = await page.evaluate(() => document.querySelector('#brandHost')?.textContent || '');
     ok('the rail brand line is painted (snapd/hostname, not a stale em-dash)',
         brand !== '' && brand !== '—', brand);
+
+    // --- the TLS trust endpoints (served over the same https origin) ---
+    const caResp = await page.evaluate(() => fetch('/ca.crt', { cache: 'no-store' }).then((r) => r.text().then((t) => ({ status: r.status, ct: r.headers.get('content-type'), isPem: t.includes('BEGIN CERTIFICATE') }))));
+    ok('/ca.crt serves the local CA PEM over https', caResp.status === 200 && caResp.isPem === true && /x-x509-ca-cert/.test(caResp.ct || ''), caResp);
+    const trustResp = await page.evaluate(() => fetch('/trust', { cache: 'no-store' }).then((r) => r.text().then((t) => ({ status: r.status, hasInstructions: /Firefox|Chrome|trust/i.test(t) }))));
+    ok('/trust serves the per-browser trust instructions', trustResp.status === 200 && trustResp.hasInstructions === true, trustResp);
+
+    // --- the plain-HTTP onboarding server (PORT+1): the non-interstitial landing ---
+    const onbTrust = await new Promise((res) => {
+        http.get({ host: '127.0.0.1', port: ONBOARD_PORT, path: '/trust', timeout: 3000 }, (r) => {
+            let b = ''; r.on('data', (d) => b += d); r.on('end', () => res({ status: r.statusCode, dark: b.includes('#202020'), hasGo: b.includes('Open the secure console') }));
+        }).on('error', (e) => res({ error: e.message })).on('timeout', function () { this.destroy(); res({ error: 'timeout' }); });
+    });
+    ok('the plain-HTTP onboarding server serves a dark /trust (no interstitial)',
+        onbTrust.status === 200 && onbTrust.dark === true && onbTrust.hasGo === true, onbTrust);
+    const onbCa = await new Promise((res) => {
+        http.get({ host: '127.0.0.1', port: ONBOARD_PORT, path: '/ca.crt', timeout: 3000 }, (r) => {
+            let b = ''; r.on('data', (d) => b += d); r.on('end', () => res({ status: r.statusCode, isPem: b.includes('BEGIN CERTIFICATE') }));
+        }).on('error', (e) => res({ error: e.message })).on('timeout', function () { this.destroy(); res({ error: 'timeout' }); });
+    });
+    ok('the onboarding server serves /ca.crt over plain HTTP', onbCa.status === 200 && onbCa.isPem === true, onbCa);
 
     ok('no page errors during the whole flow', errors.length === 0, errors);
 

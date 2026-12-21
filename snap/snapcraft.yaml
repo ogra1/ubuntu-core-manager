@@ -240,6 +240,12 @@ parts:
       chmod +x "$CRAFT_PART_INSTALL/bin/launcher-remote"
     stage-packages:
       - iw
+      # openssl: generates the remote frontend's TLS material (a local CA +
+      # a device leaf cert) on first boot — see main.js ensureTlsMaterial().
+      # Bundled (not pure-JS X.509) deliberately: cert generation is exactly
+      # the crypto plumbing where the battle-tested tool beats hand-rolled
+      # DER building, and leaf re-issuance/rotation is a real future need.
+      - openssl
 
   electron:
     plugin: nil

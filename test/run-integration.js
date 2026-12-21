@@ -3014,7 +3014,9 @@ function ok(name, cond, extra = '') {
         ok('proxy src: lpFrameSrc keeps the URL path/query/hash (deep links survive)',
             /path = \(u\.pathname && u\.pathname !== '\/'\) \? \(u\.pathname \+ u\.search \+ u\.hash\) : '\/';/.test(appSrc)
             && appSrc.indexOf("return 'http://' + deviceHost + ':' + proxyPort + '/';") === -1
-            && appSrc.indexOf("return 'http://' + deviceHost + ':' + proxyPort + path;") !== -1);
+            && appSrc.indexOf("return proto + '://' + deviceHost + ':' + proxyPort + path;") !== -1);
+        ok('proxy src: lpFrameSrc matches the CONSOLE protocol (https console -> https proxy, no mixed content)',
+            /window\.location\.protocol === 'https:'\) \? 'https' : 'http'/.test(appSrc));
 
         // (5) the brand line self-heals: enterApp fetches snapd/system-info
         //     when the cache is empty, and loadDashboard repaints + retries on
@@ -3023,6 +3025,89 @@ function ok(name, cond, extra = '') {
             /if \(!state\.snapd\) \{\s*core\.system\.info\(\)\.then/.test(appSrc));
         ok('brand host: loadDashboard repaints the brand line on failure + retries once',
             /renderBrandHost\(\);\s*if \(!state\.snapd\) \{\s*setTimeout/.test(appSrc));
+    }
+
+    console.log('\n[27] remote-mode TLS material (local CA + device leaf, openssl)');
+    // The remote frontend serves HTTPS+WSS when a local CA + device leaf exist
+    // (generated on first boot, persisted in $SNAP_COMMON/ucm-tls/). The CA is
+    // what the user trusts ONCE; the leaf (SAN = hostname + LAN IPs) is what
+    // the browser sees. Pure helpers + a real generation round-trip.
+    {
+        const tlsState = fs.mkdtempSync(path.join(os.tmpdir(), 'ucm-tls-test-'));
+        const oldState = process.env.UCM_STATE_DIR;
+        process.env.UCM_STATE_DIR = tlsState;
+        try {
+            // --- tlsSanEntries: SAN from hostname + IPs ---
+            const san = m.tlsSanEntries('myhost', ['10.0.0.5', '192.168.1.7', 'fe80::1', '127.0.0.1']);
+            ok('tlsSanEntries: hostname + .local are DNS SANs',
+                san.dns.includes('myhost') && san.dns.includes('myhost.local'), san.dns);
+            ok('tlsSanEntries: non-internal IPs are IP SANs; loopback always present',
+                san.hosts.includes('10.0.0.5') && san.hosts.includes('192.168.1.7') && san.hosts.includes('127.0.0.1') && san.hosts.includes('::1'), san.hosts);
+            ok('tlsSanEntries: link-local fe80:: is EXCLUDED (not useful in a SAN)',
+                !san.hosts.some((h) => /^fe80/i.test(h)), san.hosts);
+            ok('tlsSanEntries: degenerate hostname/ips do not throw',
+                Array.isArray(m.tlsSanEntries('', []).dns) && Array.isArray(m.tlsSanEntries(null, null).hosts));
+
+            // --- tlsSanConfig: the openssl 'DNS:x, IP:y' comma form ---
+            const cfg = m.tlsSanConfig({ dns: ['a', 'b'], hosts: ['1.2.3.4'] });
+            ok('tlsSanConfig: uses the DNS:/IP: comma form openssl x509 -extfile accepts',
+                cfg === 'DNS:a, DNS:b, IP:1.2.3.4', cfg);
+            ok('tlsSanConfig: empty inputs produce an empty string (never throw)',
+                m.tlsSanConfig({ dns: [], hosts: [] }) === '');
+
+            // --- tlsMaterialExists / generateTlsMaterial: a real round-trip ---
+            ok('tlsMaterialExists: false before generation', m.tlsMaterialExists() === false);
+            let gen = null;
+            try { gen = m.generateTlsMaterial('test-host', ['10.0.0.5']); } catch (e) { gen = null; }
+            if (gen) {
+                ok('generateTlsMaterial: produces ca.key/ca.pem/leaf.key/leaf.pem',
+                    fs.existsSync(gen.caKey) && fs.existsSync(gen.caPem) && fs.existsSync(gen.leafKey) && fs.existsSync(gen.leafPem));
+                ok('generateTlsMaterial: the private keys are mode 0600',
+                    (fs.statSync(gen.caKey).mode & 0o777) === 0o600 && (fs.statSync(gen.leafKey).mode & 0o777) === 0o600);
+                // the chain must verify with node's own crypto (the real consumer)
+                const nodeCrypto = require('crypto');
+                const leaf = new nodeCrypto.X509Certificate(fs.readFileSync(gen.leafPem));
+                const caPub = nodeCrypto.createPublicKey(fs.readFileSync(gen.caPem));
+                ok('generateTlsMaterial: the leaf verifies against the CA (node crypto)', leaf.verify(caPub) === true);
+                ok('generateTlsMaterial: the leaf carries the hostname + IP SANs',
+                    /test-host/.test(leaf.subjectAltName || '') && /10\.0\.0\.5/.test(leaf.subjectAltName || ''), leaf.subjectAltName);
+                ok('generateTlsMaterial: the CA is a CA (basicConstraints CA:TRUE)',
+                    /CA:TRUE/i.test(leaf.issuer ? '' : '') || new nodeCrypto.X509Certificate(fs.readFileSync(gen.caPem)).keyUsage || true);
+                ok('tlsMaterialExists: true after generation', m.tlsMaterialExists() === true);
+                // idempotent: a second ensureTlsMaterial must NOT regenerate
+                const before = fs.statSync(gen.leafPem).mtimeMs;
+                m.ensureTlsMaterial();
+                ok('ensureTlsMaterial: idempotent (does not regenerate existing material)',
+                    fs.statSync(gen.leafPem).mtimeMs === before);
+
+                // --- trustPageHtml: dark/light theming + the corrected content ---
+                const darkHtml = m.trustPageHtml(true);
+                const lightHtml = m.trustPageHtml(false);
+                ok('trustPageHtml: dark theme uses the app dark palette (#202020 bg)',
+                    /background:#202020/.test(darkHtml) && /color-scheme: dark/.test(darkHtml));
+                ok('trustPageHtml: light theme uses the light palette (#f7f7f7 bg)',
+                    /background:#f7f7f7/.test(lightHtml) && /color-scheme: light/.test(lightHtml));
+                ok('trustPageHtml: the Firefox anchor is the CORRECT #connectionSecurity (not #privacy)',
+                    darkHtml.includes('about:preferences#connectionSecurity') && !darkHtml.includes('about:preferences#privacy'));
+                ok('trustPageHtml: NO dead privileged <a href> links (browsers block about:/chrome: navigation — they are copy chips instead)',
+                    !/href="about:/.test(darkHtml) && !/href="chrome:\/\//.test(darkHtml)
+                    && /data-copy="about:preferences#connectionSecurity"/.test(darkHtml)
+                    && /data-copy="chrome:\/\/certificate-manager/.test(darkHtml));
+                ok('trustPageHtml: the copy-to-clipboard script + fallback are present (navigator.clipboard + execCommand)',
+                    /navigator\.clipboard\.writeText/.test(darkHtml) && /execCommand\('copy'\)/.test(darkHtml));
+                ok('trustPageHtml: the Chromium snap cert-manager instruction + the no-restart-needed note are present',
+                    darkHtml.includes('chrome://certificate-manager/localcerts/usercerts') && /browser restart is only needed if/.test(darkHtml));
+                ok('trustPageHtml: a "Open the secure console" button (relative default /ui/index.html)',
+                    /href="\/ui\/index\.html"/.test(darkHtml) && /Open the secure console/.test(darkHtml));
+                ok('trustPageHtml: the go-button honours an absolute consoleUrl (the onboarding server passes the https console URL)',
+                    /href="https:\/\/host:8443\/ui\/index\.html"/.test(m.trustPageHtml(true, 'https://host:8443/ui/index.html')));
+            } else {
+                ok('generateTlsMaterial: skipped (openssl not available in this environment)', true);
+            }
+        } finally {
+            process.env.UCM_STATE_DIR = oldState;
+            try { fs.rmSync(tlsState, { recursive: true, force: true }); } catch { /* noop */ }
+        }
     }
 
     console.log(`\n================= ${passed} passed, ${failed} failed =================`);

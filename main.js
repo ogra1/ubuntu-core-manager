@@ -48,6 +48,7 @@
  */
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -388,6 +389,360 @@ function stateDir() {
 }
 function adminFile() {
     return path.join(stateDir(), 'admin.cred');
+}
+
+/* ------------------------------------------------------------------ *
+ * TLS material for the remote frontend (UCM_REMOTE=1) — a LOCAL CA +
+ * a device LEAF cert, generated with the bundled openssl on first boot
+ * and persisted in $SNAP_COMMON/ucm-tls/ so they survive restarts and
+ * snap upgrades.
+ *
+ * WHY: the remote frontend serves the admin console (and the password
+ * gate) over the LAN. Plain HTTP leaks the password + the whole session
+ * to any LAN sniffer. A self-signed LEAF cert alone is useless in a
+ * browser (the interstitial has no easy "proceed" any more — the Pi-hole
+ * lesson), so the model is a TRUSTED CHAIN: a local CA the user installs
+ * into their trust store ONCE, and a device leaf signed by it. After the
+ * one-time CA import, the browser shows a real padlock — no interstitial.
+ *
+ * The CA is device-local and self-signed: trusting it is a per-device,
+ * per-browser action (see the /trust page for the per-browser steps).
+ * This is a deliberate home-lab trade-off, documented at /trust.
+ *
+ * openssl is bundled (snapcraft stage-packages) deliberately: cert
+ * generation is the crypto plumbing where the battle-tested tool beats
+ * hand-rolled X.509 DER building, and leaf re-issuance/rotation is a
+ * real future need (leaf certs expire; the CA stays).
+ *
+ * Files (all under $SNAP_COMMON/ucm-tls/, mode 0600 for the keys):
+ *   ca.key / ca.pem        — the local CA (long-lived, 100y)
+ *   leaf.key / leaf.pem    — the device leaf (SAN = hostname + LAN IPs,
+ *                            10y; re-issue without touching the CA)
+ * The leaf's SAN is computed at generation time from os.hostname() + the
+ * machine's LAN IPs; if the device's IP changes later, re-run generation
+ * (the /trust page explains). For the prototype this is fine.
+ * ------------------------------------------------------------------ */
+
+const TLS_DIR_NAME = 'ucm-tls';
+const TLS_CA_DAYS = 36500;   // ~100 years — the CA outlives everything
+const TLS_LEAF_DAYS = 3650;  // 10 years — re-issue well before this
+
+function tlsDir() {
+    return path.join(stateDir(), TLS_DIR_NAME);
+}
+function tlsPaths() {
+    const d = tlsDir();
+    return {
+        dir: d,
+        caKey: path.join(d, 'ca.key'),
+        caPem: path.join(d, 'ca.pem'),
+        leafKey: path.join(d, 'leaf.key'),
+        leafPem: path.join(d, 'leaf.pem'),
+    };
+}
+
+// True when a usable CA + leaf pair already exists on disk.
+function tlsMaterialExists() {
+    const p = tlsPaths();
+    try {
+        return fs.statSync(p.caKey).isFile() && fs.statSync(p.caPem).isFile()
+            && fs.statSync(p.leafKey).isFile() && fs.statSync(p.leafPem).isFile();
+    } catch { return false; }
+}
+
+// The SAN list for the leaf: the device hostname (+ .local for mDNS) and
+// every non-internal IPv4/IPv6 address the machine currently has. Pure
+// enough to unit-test (the IP enumeration is injected).
+function tlsSanEntries(hostname, ips) {
+    const dns = new Set();
+    const hosts = new Set();
+    const clean = String(hostname || '').trim().toLowerCase();
+    if (clean) { dns.add(clean); dns.add(clean + '.local'); }
+    for (const ip of (ips || [])) {
+        const s = String(ip || '').trim();
+        if (!s) continue;
+        // skip the loopback + link-local + IPv6 fe80:: (not useful in a SAN
+        // for LAN access; 127.0.0.1 IS included explicitly below for local
+        // testing). IPv6 literals go in as IP addresses (type 7), DNS names
+        // (type 2) never carry a colon.
+        if (/^fe80/i.test(s)) continue;
+        hosts.add(s);
+    }
+    hosts.add('127.0.0.1');
+    hosts.add('::1');
+    return { dns: [...dns], hosts: [...hosts] };
+}
+
+// Build the openssl SAN config VALUE for a {dns, hosts} pair, in the
+// 'DNS:name, DNS:name, IP:addr, IP:addr' comma form that
+// `openssl x509 -extfile` accepts (the indexed 'DNS.N = ...' multi-line
+// form is rejected with 'invalid empty name'). Pure.
+function tlsSanConfig(san) {
+    const parts = [];
+    for (const d of san.dns) parts.push('DNS:' + d);
+    for (const h of san.hosts) parts.push('IP:' + h);
+    return parts.join(', ');
+}
+
+// Generate (or regenerate) the CA + leaf with the bundled openssl. Runs
+// `openssl` via child_process (the snap stages it). Returns the paths, or
+// throws with the openssl stderr on failure. Idempotent: only called when
+// the material is missing/incomplete.
+function generateTlsMaterial(hostname, ips) {
+    const { execFileSync } = require('child_process');
+    const p = tlsPaths();
+    fs.mkdirSync(p.dir, { recursive: true });
+    try { fs.chmodSync(p.dir, 0o700); } catch { /* best effort */ }
+
+    const san = tlsSanEntries(hostname, ips);
+    const sanCfg = tlsSanConfig(san);
+
+    // 1. CA key + self-signed CA cert (basicConstraints CA:TRUE, keyCertSign)
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:4096', '-nodes',
+        '-keyout', p.caKey, '-out', p.caPem,
+        '-days', String(TLS_CA_DAYS),
+        '-subj', '/CN=Ubuntu Core Manager Local CA/O=Ubuntu Core Manager',
+        '-addext', 'basicConstraints=critical,CA:TRUE',
+        '-addext', 'keyUsage=critical,keyCertSign,cRLSign'],
+        { stdio: ['ignore', 'ignore', 'pipe'] });
+
+    // 2. Leaf key + CSR, signed by the CA, with the SAN + serverAuth EKU.
+    //    A leaf cert config file drives the extensions (openssl req -addext
+    //    cannot express subjectAltName with multiple types cleanly).
+    const csrPem = path.join(p.dir, 'leaf.csr');
+    const extCfg = path.join(p.dir, 'leaf-ext.cnf');
+    fs.writeFileSync(extCfg,
+        '[v3_req]\n' +
+        'subjectAltName = ' + sanCfg + '\n' +
+        'basicConstraints = CA:FALSE\n' +
+        'keyUsage = critical, digitalSignature, keyEncipherment\n' +
+        'extendedKeyUsage = serverAuth\n', { mode: 0o600 });
+    execFileSync('openssl', ['req', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', p.leafKey, '-out', csrPem,
+        '-subj', '/CN=' + (san.dns[0] || 'ucm') + '/O=Ubuntu Core Manager'],
+        { stdio: ['ignore', 'ignore', 'pipe'] });
+    execFileSync('openssl', ['x509', '-req', '-in', csrPem,
+        '-CA', p.caPem, '-CAkey', p.caKey, '-CAcreateserial',
+        '-out', p.leafPem, '-days', String(TLS_LEAF_DAYS),
+        '-extfile', extCfg, '-extensions', 'v3_req'],
+        { stdio: ['ignore', 'ignore', 'pipe'] });
+
+    // tidy the CSR + ext config (the CA serial stays — openssl bookkeeping)
+    try { fs.unlinkSync(csrPem); } catch { /* noop */ }
+    try { fs.unlinkSync(extCfg); } catch { /* noop */ }
+
+    // 0600 the private keys
+    for (const f of [p.caKey, p.leafKey]) {
+        try { fs.chmodSync(f, 0o600); } catch { /* best effort */ }
+    }
+    return p;
+}
+
+// The /trust page: per-browser instructions for installing the local CA so
+// the device leaf shows a real padlock (no interstitial). Self-contained
+// (inline CSS, Vanilla-ish palette), no external assets. Served over the
+// same origin as the frontend.
+// The /trust page: per-browser instructions for installing the local CA so
+// the device leaf shows a real padlock (no interstitial). Served TWO ways:
+//   - over plain HTTP on the onboarding port (PORT+1) — the DEFAULT landing,
+//     so the user never hits the browser's cert interstitial before trusting;
+//   - over the https console itself (/trust) — for re-reading the instructions.
+// It themes itself to match the device appearance pref (dark by default, the
+// app's default) so it does not jar against the console. Self-contained
+// (inline CSS), no external assets.
+function trustPageHtml(dark, consoleUrl) {
+    // consoleUrl: where the "Open the secure console" button points. The
+    // onboarding (plain-HTTP) server passes the ABSOLUTE https URL of the
+    // console (a relative /ui/index.html there would hit the onboarding
+    // server, which serves no console). The https /trust route passes the
+    // relative '/ui/index.html' (same origin).
+    const goHref = (typeof consoleUrl === 'string' && consoleUrl !== '') ? consoleUrl : '/ui/index.html';
+    const t = dark ? {
+        bg: '#202020', card: '#262626', border: '#333', text: '#f2f2f2',
+        muted: '#a8a8a8', code: '#2f2f2f', link: '#69c',
+    } : {
+        bg: '#f7f7f7', card: '#fff', border: '#e3e3e3', text: '#111',
+        muted: '#666', code: '#f2f2f2', link: '#06c',
+    };
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ubuntu Core Manager — trust this device</title>
+<style>
+  :root { color-scheme: ${dark ? 'dark' : 'light'}; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Ubuntu, 'Segoe UI', sans-serif; color: ${t.text};
+         background:${t.bg}; line-height:1.5; }
+  .wrap { max-width: 46rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  .brand { display:flex; align-items:center; gap:.75rem; margin-bottom:1.5rem; }
+  .brand .dot { width:2.25rem; height:2.25rem; border-radius:50%; background:#e95420; }
+  h1 { font-size:1.4rem; font-weight:400; margin:0; }
+  .lead { color:${t.muted}; margin:.25rem 0 1.5rem; }
+  .card { background:${t.card}; border:1px solid ${t.border}; border-radius:.5rem;
+          padding:1.25rem 1.5rem; margin-bottom:1rem; }
+  .card h2 { font-size:1.05rem; font-weight:500; margin:0 0 .5rem; }
+  .card p { margin:.35rem 0; }
+  code { font-family: 'Ubuntu Mono', monospace; background:${t.code};
+          padding:.1rem .35rem; border-radius:.25rem; font-size:.9em; }
+  a { color: ${t.link}; }
+  a.dl { display:inline-block; margin:.5rem 0; text-decoration:none;
+          background:#e95420; color:#fff; padding:.5rem 1rem; border-radius:.25rem; }
+  a.dl:hover { background:#c7431a; }
+  a.go { display:inline-block; margin:.75rem 0 0; text-decoration:none;
+          background:#e95420; color:#fff; padding:.6rem 1.2rem; border-radius:.25rem; }
+  a.go:hover { background:#c7431a; }
+  ol { margin:.5rem 0; padding-left:1.25rem; }
+  ol li { margin:.4rem 0; }
+  .note { font-size:.85rem; color:${t.muted}; border-left:3px solid #e95420;
+          padding-left:.75rem; margin-top:1rem; }
+  .step { font-weight:500; }
+  .hint { font-size:.85rem; color:${t.muted}; margin:.25rem 0 1rem; }
+  .alt { font-size:.85rem; color:${t.muted}; }
+  button.copy {
+    font-family: 'Ubuntu Mono', monospace; font-size:.85em;
+    background:${t.code}; color:${t.text}; border:1px solid ${t.border};
+    border-radius:.25rem; padding:.15rem .5rem; cursor:pointer;
+  }
+  button.copy:hover { border-color:#e95420; }
+  .copied { font-size:.8em; color:#62a36c; margin-left:.4rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand"><div class="dot"></div><h1>Ubuntu Core Manager</h1></div>
+  <p class="lead">This device serves its management console over an encrypted
+  connection signed by a <strong>local certificate authority</strong>. To remove
+  the browser warning, trust that local CA <strong>once</strong> on this
+  computer. After that, this device always shows a padlock.</p>
+
+  <div class="card">
+    <h2><span class="step">1.</span> Download the local CA certificate</h2>
+    <p>It is a <em>public</em> certificate — safe to download and install. The
+    private key never leaves the device.</p>
+    <a class="dl" href="/ca.crt">Download ucm-ca.crt</a>
+  </div>
+
+  <div class="card">
+    <h2><span class="step">2.</span> Trust it in your browser</h2>
+
+    <p class="hint">Browsers block web pages from opening their own
+    settings pages (<code>about:</code> / <code>chrome://</code>) for security
+    — so these addresses are <strong>click-to-copy</strong>: click the chip,
+    then paste it into a new browser tab's address bar and press Enter.</p>
+
+    <p><strong>Firefox</strong> (keeps its own certificate store):</p>
+    <ol>
+      <li>Copy and open:
+          <button type="button" class="copy" data-copy="about:preferences#connectionSecurity">about:preferences#connectionSecurity</button>
+          <span class="copied" hidden>Copied!</span>
+          <br><span class="alt">or: menu → Settings → <em>Privacy &amp; Security</em>,
+          scroll to the very bottom → <em>Certificates &amp; Data Selection</em> →
+          <strong>Certificates…</strong> → <strong>View Certificates…</strong></span></li>
+      <li>Tab <strong>Authorities</strong> → <strong>Import…</strong></li>
+      <li>Pick <code>ucm-ca.crt</code>, tick
+          <em>"Trust this CA to identify websites"</em>, OK.</li>
+    </ol>
+    <p><strong>Chromium / Chrome</strong> (the snap and desktop builds keep
+    their OWN store too — the system-wide install below is NOT picked up by
+    the snap):</p>
+    <ol>
+      <li>Copy and open:
+          <button type="button" class="copy" data-copy="chrome://certificate-manager/localcerts/usercerts">chrome://certificate-manager/localcerts/usercerts</button>
+          <span class="copied" hidden>Copied!</span>
+          <br><span class="alt">or: Settings → Privacy and security → Security →
+          Manage certificates → <strong>Authorities</strong> tab →
+          <strong>Import</strong>.</span></li>
+      <li>Pick <code>ucm-ca.crt</code>, tick
+          <em>"Trust this CA to identify websites"</em>, OK.</li>
+      <li>Switch back to this tab — the secure console loads with the padlock
+          (a browser restart is only needed if the change does not take
+          effect immediately).</li>
+    </ol>
+    <p><strong>System-wide (covers Chromium/Edge on Linux when they use the OS
+    store):</strong> install the cert into the system store
+    (e.g. <code>/usr/local/share/ca-certificates/ucm-ca.crt</code> +
+    <code>sudo update-ca-certificates</code>), then restart the browser.
+    Firefox on Linux can also be pointed at the OS store: set
+    <code>security.enterprise_roots.enabled</code> to <code>true</code> in
+    <code>about:config</code>.</p>
+  </div>
+
+  <div class="card">
+    <h2><span class="step">3.</span> Open the secure console</h2>
+    <p>Once the CA is trusted, open the encrypted console — the address bar
+    should show a padlock and the connection is encrypted end to end.</p>
+    <a class="go" href="${goHref}">Open the secure console →</a>
+  </div>
+
+  <p class="note">This CA is local to <em>this device</em> and self-signed.
+  Trusting it means your browser will accept any certificate this device's CA
+  signs — a deliberate home-lab trade-off so the admin password and session are
+  encrypted on your LAN without a public domain. If you do not trust this
+  device, do not install the CA; the console still works, but unencrypted.</p>
+</div>
+<script>
+// Click-to-copy for the browser-settings addresses. Browsers BLOCK web
+// pages from navigating to about:/chrome: privileged URLs (privilege-
+// escalation protection), so a real link can never open them — the user
+// copies the address and pastes it into a new tab's address bar instead.
+// navigator.clipboard needs a secure context; the onboarding page is plain
+// HTTP, so fall back to the legacy execCommand('copy') path.
+(function () {
+    function copyText(text, btn) {
+        var done = function () {
+            var msg = btn.parentNode.querySelector('.copied');
+            if (msg) { msg.hidden = false; setTimeout(function () { msg.hidden = true; }, 1500); }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done, function () { legacy(text, done); });
+        } else { legacy(text, done); }
+    }
+    function legacy(text, done) {
+        try {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            done();
+        } catch (e) { /* clipboard unavailable — the user can select manually */ }
+    }
+    document.addEventListener('click', function (e) {
+        var btn = e.target.closest ? e.target.closest('button.copy') : null;
+        if (btn) copyText(btn.getAttribute('data-copy'), btn);
+    });
+})();
+</script>
+</body>
+</html>`;
+}
+
+// Ensure the TLS material exists; generate it if missing. Returns the paths
+// (or null when generation is not possible — e.g. openssl missing in a dev
+// container — in which case the caller falls back to plain HTTP). Never
+// throws: a TLS failure must not take the whole remote frontend down.
+function ensureTlsMaterial() {
+    if (tlsMaterialExists()) return tlsPaths();
+    try {
+        const ips = [];
+        const ifaces = os.networkInterfaces();
+        for (const name of Object.keys(ifaces)) {
+            for (const a of (ifaces[name] || [])) {
+                if (a && !a.internal) ips.push(a.address);
+            }
+        }
+        return generateTlsMaterial(os.hostname(), ips);
+    } catch (e) {
+        console.error('UCM TLS material generation failed (falling back to plain HTTP):',
+            (e && e.message) || e);
+        return null;
+    }
 }
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64 };
 function hashPassword(password, salt) {
@@ -3329,6 +3684,8 @@ const api = {
     lpCanDecode, lpDecodeBody,
     // remote-mode per-app port proxy (section 11c; test [25])
     lpProxyPortBase, lpProxyPortFor, lpShouldProxy, lpRepointLocation, lpFixBaseTag,
+    // remote-mode TLS material (local CA + device leaf; test [27])
+    tlsDir, tlsPaths, tlsMaterialExists, tlsSanEntries, tlsSanConfig, generateTlsMaterial, ensureTlsMaterial, trustPageHtml,
     // store auth (optional, volatile)
     storeLogin, storeLogout,
 
@@ -4731,8 +5088,30 @@ function initRemote() {
             '</div></body></html>';
     }
 
+    // TLS: when the local CA + device leaf exist (ensureTlsMaterial generated
+    // them on first boot, persisted in $SNAP_COMMON/ucm-tls/), serve HTTPS +
+    // WSS so the password + session are encrypted on the wire. The browser
+    // trusts the chain once the user has imported the CA ONCE (see /trust).
+    // When the material is unavailable (openssl missing in a dev container,
+    // generation failed), fall back to plain HTTP — the frontend still works,
+    // it is just not encrypted (the honest degradation; logged loudly).
+    // Resolved ONCE here (before buildLpProxyServer + the main server) so the
+    // per-app proxies can ALSO serve TLS with the SAME leaf cert (an X.509
+    // SAN is host-based, not port-based — one cert covers :8443 and the
+    // :8550+ proxy ports), which is what keeps an https console from framing
+    // http:// proxies as mixed content.
+    const tls = ensureTlsMaterial();
+    const serverOptions = tls
+        ? { key: fs.readFileSync(tls.leafKey), cert: fs.readFileSync(tls.leafPem) }
+        : null;
+    const createServerFn = serverOptions ? https.createServer : http.createServer;
+
     // Build ONE per-app proxy server for local page `idx` (entry = the page).
     // Returns the http.Server (not yet listening) or null on a bad URL.
+    // When TLS material exists, the BROWSER-facing side is https (same leaf
+    // cert — SAN is host-based, covers every port); the UPSTREAM request to
+    // the loopback app stays http (unchanged). This avoids mixed content when
+    // the console is served over https.
     function buildLpProxyServer(idx, entry) {
         let u;
         try { u = new URL(entry.url); } catch { return null; }
@@ -4742,7 +5121,7 @@ function initRemote() {
         // the app's own origin as "host:port" (for same-app redirect detection)
         const selfOrigin = u.hostname.toLowerCase().replace(/^\[|\]$/g, '') + ':' + targetPort;
 
-        const srv = http.createServer((req, res) => {
+        const srv = createServerFn(serverOptions || {}, (req, res) => {
             const opts = {
                 hostname: u.hostname,
                 port: targetPort,
@@ -4951,9 +5330,38 @@ function initRemote() {
     );
 
     // ---- the static file server ----------------------------------------
-    const server = http.createServer((req, res) => {
+    const server = createServerFn(serverOptions || {}, (req, res) => {
         const u = new URL(req.url, 'http://localhost');
         let pathname = decodeURIComponent(u.pathname);
+
+        // ---- TLS trust endpoints (remote mode) -------------------------
+        // /ca.crt — the local CA's public certificate (PEM). The user
+        // downloads this ONCE and installs it into their browser/OS trust
+        // store; after that the device leaf (signed by this CA) shows a real
+        // padlock with NO interstitial. Public by design (it is a PUBLIC
+        // certificate — the private ca.key never leaves $SNAP_COMMON).
+        if (pathname === '/ca.crt' || pathname === '/ca.pem') {
+            const p = tlsPaths();
+            let pem = null;
+            try { pem = fs.readFileSync(p.caPem, 'utf8'); } catch { /* no material */ }
+            if (!pem) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('no TLS material on this device'); return; }
+            res.writeHead(200, {
+                'Content-Type': 'application/x-x509-ca-cert',
+                'Content-Disposition': 'attachment; filename="ucm-ca.crt"',
+                'Cache-Control': 'no-store',
+            });
+            res.end(pem);
+            return;
+        }
+        // /trust — a small page explaining how to trust the CA per browser.
+        // Served over the SAME origin (so it works once TLS is up, and still
+        // works over plain HTTP before the CA is trusted — the user needs it
+        // exactly when the browser is showing the interstitial).
+        if (pathname === '/trust') {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(trustPageHtml(appearancePref === 'dark'));
+            return;
+        }
 
         // local-page reachability (remote mode): the renderer polls this
         // (same-origin) to tell a DOWN local page from an up one — the iframe
@@ -5150,7 +5558,9 @@ function initRemote() {
     }
 
     server.listen(PORT, HOST, () => {
-        console.log('UCM remote frontend listening on http://' + HOST + ':' + PORT + '/  (ws: /ws)');
+        const scheme = serverOptions ? 'https' : 'http';
+        console.log('UCM remote frontend listening on ' + scheme + '://' + HOST + ':' + PORT + '/  (ws: /ws)'
+            + (serverOptions ? '  [TLS: local CA + device leaf]' : '  [NO TLS — plain HTTP, material unavailable]'));
         // arm the watchdog for the remote session like the kiosk does
         ipfwdApplyPref();
     });
@@ -5159,7 +5569,68 @@ function initRemote() {
         process.exit(1);
     });
 
-    return { server, wss };
+    // ---- the plain-HTTP onboarding server (TLS only) --------------------
+    // When the console is HTTPS, the user's FIRST visit would hit the browser
+    // cert interstitial (the local CA is not trusted yet) — exactly the
+    // dead-end this whole feature is meant to avoid. So a SECOND, plain-HTTP
+    // listener on PORT+1 serves ONLY the onboarding surface (/ -> /trust,
+    // /trust, /ca.crt): the user lands on a normal (unencrypted, no warning)
+    // page, downloads + trusts the CA, then clicks through to the secure
+    // console. It serves NO console surface (no /ws, no IPC, no local pages)
+    // — only the static trust material — so the attack surface is minimal.
+    // When there is no TLS material the main server is already plain HTTP and
+    // this listener is not started (nothing to onboard to).
+    let onboardingServer = null;
+    if (serverOptions) {
+        const ONBOARD_PORT = parseInt(process.env.UCM_REMOTE_ONBOARD_PORT || String(PORT + 1), 10);
+        onboardingServer = http.createServer((req, res) => {
+            const u = new URL(req.url, 'http://localhost');
+            const pathname = decodeURIComponent(u.pathname);
+            if (pathname === '/' || pathname === '') {
+                res.writeHead(302, { Location: '/trust' });
+                res.end();
+                return;
+            }
+            if (pathname === '/trust') {
+                // the go-button must point at the HTTPS console (absolute
+                // URL) — a relative /ui/index.html here would hit the
+                // onboarding server, which serves no console. Derive the host
+                // from the request (works on any LAN address); the port is the
+                // https console's (PORT), scheme https.
+                const reqHost = (req.headers.host || '').split(':')[0] || 'localhost';
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+                res.end(trustPageHtml(appearancePref === 'dark', 'https://' + reqHost + ':' + PORT + '/ui/index.html'));
+                return;
+            }
+            if (pathname === '/ca.crt' || pathname === '/ca.pem') {
+                let pem = null;
+                try { pem = fs.readFileSync(tlsPaths().caPem, 'utf8'); } catch { /* no material */ }
+                if (!pem) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('no TLS material on this device'); return; }
+                res.writeHead(200, {
+                    'Content-Type': 'application/x-x509-ca-cert',
+                    'Content-Disposition': 'attachment; filename="ucm-ca.crt"',
+                    'Cache-Control': 'no-store',
+                });
+                res.end(pem);
+                return;
+            }
+            // everything else: point at the trust page (the console is on the
+            // https port; this listener is onboarding-only)
+            res.writeHead(302, { Location: '/trust' });
+            res.end();
+        });
+        onboardingServer.on('error', (e) => {
+            // a bind failure here must NOT kill the frontend (the console is
+            // the important part); log + drop.
+            console.error('UCM onboarding server error (port ' + ONBOARD_PORT + '):', e.message);
+            onboardingServer = null;
+        });
+        onboardingServer.listen(ONBOARD_PORT, HOST, () => {
+            console.log('UCM onboarding (trust) page on http://' + HOST + ':' + ONBOARD_PORT + '/trust  [plain HTTP, no interstitial]');
+        });
+    }
+
+    return { server, wss, onboardingServer };
 }
 
 // Entry point: UCM_REMOTE=1 boots the remote browser frontend (no Electron

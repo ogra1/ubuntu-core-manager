@@ -3936,7 +3936,16 @@ function lpFrameSrc(url, framed, lpIndex, proxyPort, secure) {
                 const u = new URL(url);
                 path = (u.pathname && u.pathname !== '/') ? (u.pathname + u.search + u.hash) : '/';
             } catch { /* unparseable: root */ }
-            return 'http://' + deviceHost + ':' + proxyPort + path;
+            // PROTOCOL: match the CONSOLE page's protocol. Under an https
+            // console, an http:// proxy iframe is MIXED CONTENT (blocked by
+            // the browser). The per-app proxies serve TLS with the same leaf
+            // cert when the device has TLS material (an X.509 SAN is
+            // host-based, not port-based — one cert covers every port), so
+            // https://device:8551/ is trusted once the CA is imported. When
+            // the console is plain http (no TLS material), the proxies are
+            // http too — same protocol, no mixed content either way.
+            const proto = (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') ? 'https' : 'http';
+            return proto + '://' + deviceHost + ':' + proxyPort + path;
         }
         // no proxy port AND no device host: nothing sensible to load — leave
         // the frame on its current (direct) src; the reachability probe + the
