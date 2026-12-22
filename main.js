@@ -5437,6 +5437,30 @@ function initRemote() {
         const u = new URL(req.url, 'http://localhost');
         let pathname = decodeURIComponent(u.pathname);
 
+        // ---- favicon (remote mode) ------------------------------------
+        // Serve the UCM icon as the favicon (SVG — modern browsers support
+        // <link rel="icon" type="image/svg+xml">). The browser's automatic
+        // /favicon.ico request is answered here instead of 404-ing.
+        if (pathname === '/favicon.ico') {
+            // Inline SVG (the branding/ dir is not in the snap's prime —
+            // inlining avoids a file-read that would 404 on the device).
+            const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">' +
+                '<rect width="256" height="256" rx="48" fill="#262626"/>' +
+                '<g transform="translate(128,128)">' +
+                '<line x1="0" y1="-36" x2="0" y2="-72" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>' +
+                '<line x1="0" y1="36" x2="0" y2="72" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>' +
+                '<line x1="-36" y1="0" x2="-72" y2="0" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>' +
+                '<line x1="36" y1="0" x2="72" y2="0" stroke="#e95420" stroke-width="6" stroke-linecap="round"/>' +
+                '<circle cx="0" cy="-72" r="10" fill="#e95420"/>' +
+                '<circle cx="0" cy="72" r="10" fill="#e95420"/>' +
+                '<circle cx="-72" cy="0" r="10" fill="#e95420"/>' +
+                '<circle cx="72" cy="0" r="10" fill="#e95420"/>' +
+                '<circle r="36" fill="#e95420"/></g></svg>';
+            res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' });
+            res.end(svg);
+            return;
+        }
+
         // ---- TLS trust endpoints (remote mode) -------------------------
         // /ca.crt — the local CA's public certificate (PEM). The user
         // downloads this ONCE and installs it into their browser/OS trust
