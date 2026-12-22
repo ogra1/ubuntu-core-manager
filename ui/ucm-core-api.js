@@ -117,6 +117,20 @@ function buildUcmCoreApi(transport) {
             logout: invoke('store:logout'),          // () => status
         }),
 
+        // ---- per-app quirk actions (see ui/app-quirks.js) ------------------
+        quirks: Object.freeze({
+            setToken: invoke('lxd:set-token'),       // (token) => { ok }
+            trustInstructions: invoke('lxd:trust-instructions'), // () => { instructions }
+            tokenStatus: invoke('lxd:token-status'),     // () => { hasToken }
+            invoke: (channel, ...args) => {
+                const ALLOWED = ['lxd:set-token', 'lxd:trust-instructions', 'lxd:token-status'];
+                if (ALLOWED.indexOf(channel) === -1) {
+                    return Promise.reject(new Error('Unknown quirk channel: ' + channel));
+                }
+                return invoke(channel)(...args);
+            },
+        }),
+
         // ---- system monitoring & management --------------------------------
         system: Object.freeze({
             info: invoke('sys:info'),               // { snapd, host, model, netdev, warnings }

@@ -271,10 +271,23 @@ function switchView(name) {
         system: loadSystem,
     };
     if (loaders[name]) loaders[name]();
-    // round I: a local-page view has NO loader — the <webview> is already in
-    // the DOM (hidden views still render), so switching just reveals it.
+    // Local-page views: reload the iframe on EVERY view switch. Rationale:
+    // (1) loading="lazy" defers the load in hidden views — the iframe may
+    //     never have loaded if the user never visited it before.
+    // (2) After a UCM restart/reinstall, the proxy ports may not have been
+    //     bound when the iframe first loaded — a stale error page sticks.
+    // (3) The app behind the iframe may have restarted (session expired,
+    //     update applied) — a fresh load picks up the new state.
+    // The reload is cheap (the proxy serves from the local app, no WAN round
+    // trip) and ensures the user ALWAYS sees fresh content on navigation.
+    if (/^lp-\d+$/.test(name)) {
+        const view = document.getElementById('view-' + name);
+        const fn = view && view.__ucmLpReload;
+        if (typeof fn === 'function') fn();
+    }
     // The embedded-page Reload control in the top bar follows the view.
     updateTopbarLpReload();
+    updateTopbarLpConfigure();
 }
 
 function enterApp() {
@@ -305,7 +318,11 @@ function enterApp() {
             renderBrandHost();
         }).catch(() => { /* the Dashboard loader retries */ });
     }
-    renderLocalPages(); // round I: first paint of the sidebar entries + <webview> views
+    // Fetch the quirk token status (async) so the panel can be hidden if a
+    // token is already stored. The panel is ALWAYS rendered (hidden by
+    // default when a token exists), so no second renderLocalPages is needed.
+    refreshQuirkTokenStatus();
+    renderLocalPages();
     const fromHash = (location.hash || '').replace('#', '');
     switchView(isView(fromHash) ? fromHash : 'dashboard');
 }
@@ -3945,7 +3962,23 @@ function lpRemoteSrc(url) {
 // yet) falls back to direct load — the common case. 'secure' is computed from
 // the URL and is never null, so https pages proxy from the very first paint.
 // lpIndex is the page's position in the localPages list.
+// REMOTE: apps that require DIRECT load (no proxy). LXD's web UI uses
+// browser-side mTLS (the browser generates a client cert via WebCrypto,
+// downloads a .pfx, and presents it to LXD on every request). Through a
+// proxy, the browser's cert is never presented — the proxy would need its
+// own cert, but the LXD UI's setup flow is designed for direct connections.
+// Loading LXD directly lets the browser's native mTLS work as intended.
+function lpDirectLoad(url) {
+    // Direct-load apps bypass the proxy entirely. Currently EMPTY — LXD uses
+    // a bearer token through the proxy (no direct load needed). This function
+    // is kept as the extension point for future apps that require direct
+    // browser connections (e.g. apps with WebAuthn or client-side certs).
+    return false;
+}
+
 function lpFrameSrc(url, framed, lpIndex, proxyPort, secure) {
+    // Direct-load apps bypass the proxy entirely (mTLS, downloads, etc.)
+    if (lpDirectLoad(url)) return lpRemoteSrc(url);
     if (framed === true || secure === true) {
         // the per-app port proxy: the app's own origin on the device. proxyPort
         // is ALWAYS reported by the daemon (base + idx), so this is the target
@@ -3994,6 +4027,23 @@ const lpToastSeen = new Set();
 // render the sidebar local-page entries (the separator + the links) AND the
 // <webview> views (one per entry). Re-runs on every list change (the auth
 // payload push) and once at enterApp (the first paint).
+// Module-level cache: whether each quirk's token is already configured.
+// Fetched at boot (enterApp) so renderLocalPages can check synchronously.
+const __quirkTokenStatus = { lxd: false };
+async function refreshQuirkTokenStatus() {
+    try {
+        const status = await core.quirks.invoke('lxd:token-status');
+        __quirkTokenStatus.lxd = !!(status && status.hasToken);
+    } catch { /* assume not set */ }
+    // Update the panel visibility directly (no full re-render — that would
+    // destroy the iframes). If a token is now stored, hide the panel.
+    if (__quirkTokenStatus.lxd) {
+        document.querySelectorAll('.ucm-quirk-panel').forEach((p) => {
+            p.classList.add('ucm-hidden');
+        });
+    }
+}
+
 function renderLocalPages() {
     const nav = document.querySelector('.ucm-side .p-side-navigation__list');
     const main = $('#appShell .ucm-main');
@@ -4075,7 +4125,7 @@ function renderLocalPages() {
             // the iframe guest: sandbox it like the webview partition did (no
             // same-origin, no top-navigation, no forms/plugins) so a compromised
             // local page can't reach the console's origin.
-            wv.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+            wv.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
             wv.setAttribute('loading', 'lazy');
         }
         const view = el('section', { class: 'ucm-view ucm-view--webview ucm-hidden', id: 'view-' + e.id, 'data-view': e.id });
@@ -4094,6 +4144,9 @@ function renderLocalPages() {
             lpToasted = false;
             fb.classList.add('ucm-hidden');
             wv.classList.remove('ucm-webview--down');
+            // Force eager loading (a lazy iframe in a just-revealed view may
+            // not start loading immediately — this ensures the reload fires).
+            wv.loading = 'eager';
             wv.setAttribute('src', guestSrc + (guestSrc.includes('?') ? '&' : '?') + 'r=' + Date.now());
             setTimeout(() => {
                 fetch('/lp-reach', { cache: 'no-store' }).then((r) => r.json()).then((d) => {
@@ -4119,6 +4172,132 @@ function renderLocalPages() {
         // lifecycle (did-fail-load etc.) and gets no button.
         wrap.append(fb, wv);
         view.append(wrap);
+        // PER-APP QUIRK PANEL: if a quirk matches this local page's URL,
+        // render a helper panel above the iframe (e.g. the LXD trust-token
+        // generator). The quirk registry lives in ui/app-quirks.js; this is
+        // the generic wiring that renders whatever the matched quirk declares.
+        const quirk = (window.ucmQuirks && window.ucmQuirks.forUrl(e.url)) || null;
+        // Skip the panel if a token is already stored (fetched at boot into
+        // __quirkTokenStatus). The topbar 'Configure' button can re-show it.
+        if (quirk) {
+            const panel = el('div', { class: 'ucm-quirk-panel' });
+            // Dismiss button (top-right corner)
+            const dismissBtn = el('button', {
+                class: 'ucm-quirk-panel__dismiss',
+                type: 'button',
+                text: '×',
+                'aria-label': 'Dismiss',
+            });
+            dismissBtn.addEventListener('click', () => { panel.classList.add('ucm-hidden'); });
+            const header = el('div', { class: 'ucm-quirk-panel__header' },
+                el('div', { class: 'ucm-quirk-panel__title', text: quirk.title }),
+                dismissBtn);
+            panel.append(header);
+            panel.append(el('p', { class: 'ucm-quirk-panel__desc', text: quirk.description }));
+            for (const action of (quirk.actions || [])) {
+                const resultEl = el('div', { class: 'ucm-quirk-panel__result ucm-hidden' });
+                let inputEl = null;
+                let btn;
+                if (action.input) {
+                    // Input action: text field + submit button in a row
+                    inputEl = el('input', {
+                        class: 'ucm-quirk-panel__input',
+                        type: 'text',
+                        placeholder: 'Paste token…',
+                    });
+                    btn = el('button', {
+                        class: 'p-button ucm-quirk-panel__btn',
+                        type: 'button',
+                        text: action.label,
+                    });
+                    const row = el('div', { class: 'ucm-quirk-panel__row' }, inputEl, btn);
+                    panel.append(row, resultEl);
+                } else {
+                    // Button action: toggle the result on click
+                    btn = el('button', {
+                        class: 'p-button--base p-button ucm-quirk-panel__btn',
+                        type: 'button',
+                        text: action.label,
+                    });
+                    panel.append(btn, resultEl);
+                }
+                let lastResult = null;
+                btn.addEventListener('click', async () => {
+                    // Toggle: if the result is already visible with the same content, hide it
+                    if (!resultEl.classList.contains('ucm-hidden') && lastResult === action.id) {
+                        resultEl.classList.add('ucm-hidden');
+                        lastResult = null;
+                        return;
+                    }
+                    btn.classList.add('is-disabled');
+                    const origText = btn.textContent;
+                    btn.textContent = 'Working…';
+                    resultEl.classList.add('ucm-hidden');
+                    try {
+                        const args = action.input && inputEl ? [inputEl.value] : [];
+                        const result = await core.quirks.invoke(action.channel, ...args);
+                        // Format the result
+                        let display = '';
+                        if (result && result.instructions) {
+                            display = result.instructions;
+                        } else if (result && result.ok) {
+                            display = 'Token saved ✓';
+                        } else if (typeof result === 'string') {
+                            display = result;
+                        } else if (result && typeof result === 'object') {
+                            display = JSON.stringify(result, null, 2);
+                        } else {
+                            display = String(result || 'Done');
+                        }
+                        resultEl.textContent = '';
+                        resultEl.append(el('code', { class: 'ucm-quirk-panel__token mono', text: display }));
+                        // Copy button for instructions
+                        let copyText = display;
+                        if (result && result.instructions) {
+                            const lines = display.split(String.fromCharCode(10)).filter((l) => l.trim().startsWith('sudo') || l.trim().startsWith('lxc'));
+                            if (lines.length) copyText = lines.map((l) => l.trim()).join(String.fromCharCode(10));
+                        }
+                        const copyBtn = el('button', {
+                            class: 'p-button--base p-button ucm-quirk-panel__copy',
+                            type: 'button',
+                            text: 'Copy',
+                        });
+                        copyBtn.addEventListener('click', () => {
+                            if (navigator.clipboard && navigator.clipboard.writeText) {
+                                navigator.clipboard.writeText(copyText).then(() => {
+                                    copyBtn.textContent = 'Copied!';
+                                    setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+                                });
+                            }
+                        });
+                        resultEl.append(copyBtn);
+                        resultEl.classList.remove('ucm-hidden');
+                        lastResult = action.id;
+                        // Clear the input on success
+                        if (action.input && inputEl) inputEl.value = '';
+                    } catch (err) {
+                        resultEl.textContent = '';
+                        resultEl.append(el('span', {
+                            class: 'ucm-quirk-panel__error',
+                            text: 'Error: ' + (err.message || String(err)),
+                        }));
+                        resultEl.classList.remove('ucm-hidden');
+                        lastResult = action.id;
+                    } finally {
+                        btn.classList.remove('is-disabled');
+                        btn.textContent = origText;
+                    }
+                });
+            }
+            // Hide the panel by default if a token is already stored (the
+            // gear button toggles it). Always render it so the gear can
+            // show/hide without re-rendering the views.
+            if (__quirkTokenStatus[quirk.id] && !__quirkTokenStatus.__forceShow) {
+                panel.classList.add('ucm-hidden');
+            }
+            // Insert the panel BEFORE the iframe wrap (above it)
+            view.insertBefore(panel, wrap);
+        }
         // The guest's load lifecycle -> the unreachable fallback.
         //
         // KIOSK (<webview>): a refused connection fires did-fail-load (the real
@@ -4424,6 +4603,22 @@ function setTopbarLpReload(fn) {
     __topbarLpReloadFn = fn || null;
     updateTopbarLpReload();
 }
+function updateTopbarLpConfigure() {
+    const btn = $('#topbarLpConfigure');
+    if (!btn) return;
+    const isLp = /^lp-\d+$/.test(state.view || '');
+    // Show only if: remote mode, on an lp view, the view has a quirk, AND
+    // a token is already stored (otherwise the panel is already visible).
+    let show = false;
+    if (window.ucmRemote && isLp) {
+        const page = (state.localPages || []).find((e) => e && e.id === state.view);
+        const quirk = page && window.ucmQuirks && window.ucmQuirks.forUrl(page.url);
+        show = !!quirk && __quirkTokenStatus[quirk.id] === true;
+    }
+    btn.classList.toggle('ucm-hidden', !show);
+    btn.hidden = !show;
+}
+
 function updateTopbarLpReload() {
     const btn = $('#topbarLpReload');
     if (!btn) return;
@@ -5933,6 +6128,18 @@ function wire() {
     $('#lockBtn').addEventListener('click', doLock);
     // the embedded-page Reload control (remote mode): acts on the CURRENTLY
     // VISIBLE local page via the registered action (setTopbarLpReload).
+    // The configure button: re-shows the quirk panel for the current lp view
+    const topbarConfigure = $('#topbarLpConfigure');
+    if (topbarConfigure) topbarConfigure.addEventListener('click', (event) => {
+        // Toggle the quirk panel on the CURRENT view. The panel is ALWAYS
+        // rendered (hidden by default if a token is stored), so this is
+        // just a visibility toggle — no re-render, no iframe destruction.
+        const view = document.getElementById('view-' + state.view);
+        const panel = view && view.querySelector('.ucm-quirk-panel');
+        if (panel) panel.classList.toggle('ucm-hidden');
+        // Blur on pointer clicks so the Vanilla tooltip doesn't stick.
+        if (event && event.detail > 0 && typeof topbarConfigure.blur === 'function') topbarConfigure.blur();
+    });
     const topbarLp = $('#topbarLpReload');
     if (topbarLp) topbarLp.addEventListener('click', (event) => {
         if (typeof __topbarLpReloadFn === 'function') __topbarLpReloadFn(state.view);

@@ -211,7 +211,7 @@ function makeTlsApp() {
     const page = await browser.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
-    page.on('requestfailed', (r) => errors.push('requestfailed: ' + r.url() + ' ' + (r.failure() && r.failure().errorText)));
+    page.on('requestfailed', (r) => { const err = r.failure() && r.failure().errorText; if (err !== 'net::ERR_ABORTED') errors.push('requestfailed: ' + r.url() + ' ' + err); });
     page.on('response', (r) => { if (r.status() >= 400) errors.push('http ' + r.status() + ': ' + r.url()); });
 
     // the remote frontend serves HTTPS when TLS material exists (it does —
@@ -253,11 +253,11 @@ function makeTlsApp() {
             const f = document.querySelector('#view-lp-0 iframe');
             return f ? f.getAttribute('src') : '';
         });
-        if (iframeSrc === 'https://127.0.0.1:' + PROXY_BASE + '/') break;
+        if (iframeSrc.split('?')[0] === 'https://127.0.0.1:' + PROXY_BASE + '/') break;
         await sleep(250);
     }
     ok('the iframe is swapped to the per-app proxy port (framed=true)',
-        iframeSrc === 'https://127.0.0.1:' + PROXY_BASE + '/', iframeSrc);
+        iframeSrc.split('?')[0] === 'https://127.0.0.1:' + PROXY_BASE + '/', iframeSrc);
 
     // debug dump if the frame never appears
     if (!page.frames().some((f) => f.url().includes(':' + PROXY_BASE + '/'))) {
@@ -375,7 +375,7 @@ function makeTlsApp() {
     // THE PATH SURVIVES: the deep link /admin/ must land on the proxy's
     // /admin/ (the old hardcoded '/' showed Pi-hole's root 404)
     ok('the proxy src keeps the URL path (the /admin/ deep link survives)',
-        tlsSrc === 'https://127.0.0.1:' + (PROXY_BASE + 1) + '/admin/', tlsSrc);
+        tlsSrc.split('?')[0] === 'https://127.0.0.1:' + (PROXY_BASE + 1) + '/admin/', tlsSrc);
     // the proxy terminated TLS: the frame renders the app's DASHBOARD (not
     // the root 404) over plain http
     let tlsFrameOk = false;

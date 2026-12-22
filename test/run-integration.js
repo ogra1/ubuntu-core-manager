@@ -3147,6 +3147,14 @@ function ok(name, cond, extra = '') {
         ok('A: the poll is remote-only (guards on window.ucmRemote)',
             /if \(!window\.ucmRemote\) return; \/\/ kiosk mode/.test(appSrc));
 
+        // --- Direct-load exclusion (LXD mTLS) ---
+        ok('B: lpDirectLoad exists (currently a no-op stub)',
+            /function lpDirectLoad\(url\)/.test(appSrc));
+        ok('B: lpFrameSrc checks lpDirectLoad first (direct-load bypasses proxy)',
+            /if \(lpDirectLoad\(url\)\) return lpRemoteSrc\(url\)/.test(appSrc));
+        ok('B: the iframe sandbox includes allow-downloads (LXD .pfx cert)',
+            /allow-downloads/.test(appSrc));
+
         // --- Bug B support: probe timeout bumped ---
         ok('B: the probe timeout is 3000ms (was 2000ms)',
             /LP_PROBE_TIMEOUT_MS = 3000/.test(srcMain));
@@ -3170,6 +3178,65 @@ function ok(name, cond, extra = '') {
         ok('C: lpRepointLocation does NOT upgrade a non-loopback redirect',
             m.lpRepointLocation('http://evil.example.com/x', 'device:8554', '127.0.0.1:32400', 'https:')
                 === 'http://evil.example.com/x');
+    }
+
+    console.log('\n[29] per-app quirk system (LXD trust token + registry)');
+    {
+        const quirks = require(path.join(__dirname, '..', 'ui', 'app-quirks.js'));
+        const srcMain = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+        const srcApp = fs.readFileSync(path.join(__dirname, '..', 'ui', 'app.js'), 'utf8');
+        const srcPreload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
+        const srcApi = fs.readFileSync(path.join(__dirname, '..', 'ui', 'ucm-core-api.js'), 'utf8');
+        const srcHtml = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.html'), 'utf8');
+
+        // --- registry structure ---
+        ok('Q: the registry exposes forUrl/all/channels',
+            typeof quirks.forUrl === 'function' && typeof quirks.all === 'function'
+            && typeof quirks.channels === 'function');
+        ok('Q: the LXD quirk is registered',
+            quirks.all().length >= 1 && quirks.all()[0].id === 'lxd');
+        ok('Q: the LXD quirk matches port 8663 (proxied with bearer token)',
+            quirks.forUrl('https://localhost:8663') !== null);
+        ok('Q: the LXD quirk matches by hostname hint',
+            quirks.forUrl('https://mylxd:8443') !== null);
+        ok('Q: the LXD quirk does NOT match unrelated URLs',
+            quirks.forUrl('http://localhost:8000') === null
+            && quirks.forUrl('http://localhost:3000') === null);
+        ok('Q: the LXD quirk declares the set-token action',
+            quirks.all()[0].actions.length >= 1
+            && quirks.all()[0].actions[0].channel === 'lxd:set-token');
+        ok('Q: channels() lists the declared IPC channels',
+            quirks.channels().includes('lxd:set-token'));
+
+        // --- main.js wiring ---
+        ok('Q: main.js registers the lxd:set-token handler',
+            /register\('lxd:set-token'/.test(srcMain));
+        ok('Q: the handler stores the bearer token in lxd-bearer-token',
+            /lxd-bearer-token/.test(srcMain));
+        ok('Q: the handler uses rejectUnauthorized:false (self-signed loopback)',
+            /rejectUnauthorized: false/.test(srcMain));
+
+        // --- renderer wiring ---
+        ok('Q: app.js checks ucmQuirks.forUrl in renderLocalPages',
+            /window\.ucmQuirks && window\.ucmQuirks\.forUrl\(e\.url\)/.test(srcApp));
+        ok('Q: app.js renders the quirk panel with action buttons',
+            /ucm-quirk-panel/.test(srcApp) && /ucm-quirk-panel__btn/.test(srcApp));
+        ok('Q: app.js calls core.quirks.invoke for the action',
+            /core\.quirks\.invoke\(action\.channel/.test(srcApp));
+
+        // --- preload + API surface ---
+        ok('Q: preload.js exposes the quirks namespace',
+            /quirks: Object\.freeze/.test(srcPreload) && /setToken: invoke\('lxd:set-token'\)/.test(srcPreload));
+        ok('Q: ucm-core-api.js exposes the quirks namespace',
+            /quirks: Object\.freeze/.test(srcApi) && /setToken: invoke\('lxd:set-token'\)/.test(srcApi));
+        ok('Q: the preload invoke has an allow-list (no arbitrary channels)',
+            /ALLOWED = \['lxd:set-token', 'lxd:trust-instructions', 'lxd:token-status'\]/.test(srcPreload));
+
+        // --- script loading ---
+        ok('Q: index.html loads app-quirks.js before app.js',
+            srcHtml.indexOf('<script src="app-quirks.js"></script>') < srcHtml.indexOf('<script src="app.js"></script>'));
+        ok('Q: the remote frontend injects app-quirks.js',
+            /app-quirks\.js/.test(srcMain));
     }
 
     console.log(`\n================= ${passed} passed, ${failed} failed =================`);

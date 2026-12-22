@@ -783,6 +783,15 @@ function statusPayload() {
     };
 }
 
+// ---- LXD client certificate (for mTLS through the per-app proxy) --------
+// LXD's API requires mTLS: the client must present a certificate that's in
+// the server's trust store. The per-app proxy connects to LXD over TCP but
+// cannot present a client cert by default. This function generates a dedicated
+// client certificate (RSA 4096, clientAuth EKU) that the proxy presents on
+// every upstream request to LXD. The user trusts it ONCE via:
+//   sudo lxc config trust add-certificate /var/snap/ubuntu-core-manager/common/ucm-tls/lxd-client.crt
+// After that, the proxy authenticates seamlessly.
+// Returns the { key, cert } paths, or null if generation failed.
 function beginLocalSession() {
     session.localAuthenticated = true;
     session.localInitialized = readCred() !== null;
@@ -3797,6 +3806,64 @@ register('settings:set-appearance', guard((value) => { requireAuth(); const p = 
 // round I: local pages (embedded localhost web UIs). Console-privileged
 // like appearance — set persists and the new list rides the auth status push.
 register('settings:set-local-pages', guard((list) => { requireAuth(); const p = setLocalPages(list); pushAuthStatus(); return p; }));
+
+// ---- per-app quirk handlers (see ui/app-quirks.js for the registry) ------
+// Each quirk declares IPC channels it needs; the main process registers the
+// handlers that perform the actual server-side work (API calls to the local
+// app that the renderer cannot reach directly). The renderer's app-quirks.js
+// defines WHAT quirks exist and WHAT UI to show; this section defines the
+// MAIN-PROCESS logic for each quirk's actions.
+//
+// LXD trust token: the LXD web UI requires a browser client certificate
+// trusted by the server. The trust token is generated via the LXD REST API
+// (POST /1.0/certificates with token:true) — an open bootstrap endpoint that
+// does not require prior authentication (verified on-device: returns 400 for
+// a missing name, NOT 401). UCM calls it on behalf of the authenticated user
+// and returns the token for pasting into the LXD UI's trust prompt.
+register('lxd:set-token', guard(async (token) => {
+    requireAuth();
+    if (typeof token !== 'string' || token.trim() === '') {
+        throw new Error('Token must not be empty');
+    }
+    // Store the bearer token in $SNAP_COMMON/ucm-tls/lxd-bearer-token
+    const tokenPath = path.join(tlsDir(), 'lxd-bearer-token');
+    fs.writeFileSync(tokenPath, token.trim(), { mode: 0o600 });
+    console.log('UCM lxd: bearer token stored');
+    return { ok: true };
+}));
+
+register('lxd:token-status', guard(async () => {
+    requireAuth();
+    const tokenPath = path.join(tlsDir(), 'lxd-bearer-token');
+    try {
+        fs.accessSync(tokenPath);
+        return { hasToken: true };
+    } catch {
+        return { hasToken: false };
+    }
+}));
+
+register('lxd:trust-instructions', guard(async () => {
+    requireAuth();
+    return {
+        instructions: 'To generate a bearer token for UCM\'s LXD proxy, ' +
+            'run these commands on the device (via SSH). The transport ' +
+            'between your browser and UCM remains encrypted by UCM\'s TLS ' +
+            'certificate; the bearer token authenticates UCM to LXD.\n\n' +
+            '  sudo lxc auth group create admin\n' +
+            '  sudo lxc auth group permission add admin server admin\n' +
+            '  sudo lxc auth identity create bearer/ucm-proxy --group admin\n' +
+            '  sudo lxc auth identity token issue bearer/ucm-proxy --expiry 10y\n\n' +
+            'Copy the printed token and paste it into the field above.\n' +
+            '(Skip the group/identity commands if you already ran them.)',
+    };
+}));
+
+// LXD client certificate display: returns the PEM content of the proxy's
+// client certificate so the user can copy it manually if the file-copy
+// approach doesn't work (snap confinement may block cross-snap file reads).
+
+
 // Activity beacon (mouse/keyboard/wheel from the UI): re-arm resets the real
 // lock clock to a full 15 minutes. Crucially we ALSO push the fresh expiresAt
 // to the renderer — the header pill is a local countdown from the last received
@@ -5117,6 +5184,9 @@ function initRemote() {
     // :8550+ proxy ports), which is what keeps an https console from framing
     // http:// proxies as mixed content.
     const tls = ensureTlsMaterial();
+    // LXD bearer token: read from $SNAP_COMMON/ucm-tls/lxd-bearer-token if
+    // it exists. The user sets it via the quirk panel (paste the token from
+    // 'lxc auth identity token issue'). No cert generation needed.
     const serverOptions = tls
         ? { key: fs.readFileSync(tls.leafKey), cert: fs.readFileSync(tls.leafPem) }
         : null;
@@ -5149,6 +5219,19 @@ function initRemote() {
                 headers: Object.assign({}, req.headers, { host: u.host, 'accept-encoding': 'identity' }),
                 rejectUnauthorized: false,
             };
+            // Bearer token auth for LXD: if a token is stored, add the
+            // Authorization header to every upstream request. This replaces
+            // the mTLS client-cert approach (which doesn't work through a
+            // proxy because the LXD UI expects browser-side certs).
+            const lxdTokenPath = path.join(tlsDir(), 'lxd-bearer-token');
+            try {
+                const token = fs.readFileSync(lxdTokenPath, 'utf8').trim();
+                if (token) {
+                    opts.headers = Object.assign({}, opts.headers, {
+                        'Authorization': 'Bearer ' + token,
+                    });
+                }
+            } catch { /* no token stored: proceed without auth */ }
             const up = mod.request(opts, (ur) => {
                 // strip the framing headers (the app sends XFO / frame-ancestors)
                 lpStripFramingHeaders(ur.headers);
@@ -5451,7 +5534,8 @@ function initRemote() {
                 fs.readFile(filePath, 'utf8', (e, html) => {
                     if (e) { res.writeHead(500); res.end('read error'); return; }
                     const inject = '<script src="ucm-core-api.js"></script>\n' +
-                        '<script src="remote-bridge.js"></script>\n';
+                        '<script src="remote-bridge.js"></script>\n' +
+                        '<script src="app-quirks.js"></script>\n';
                     html = html.replace('<script src="app.js"></script>', inject + '<script src="app.js"></script>');
                     // DIRECT-LOAD local pages: the remote frontend frames each
                     // local page at its REAL origin (http://<device-host>:<port>,

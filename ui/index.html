@@ -197,6 +197,14 @@
                 <i class="p-icon--refresh"></i>
                 <span class="p-tooltip__message">Reload the embedded page</span>
             </button>
+            <button type="button" id="topbarLpConfigure"
+                    class="p-button--base p-button ucm-iconbtn ucm-topbar__lpreload p-tooltip--btm-center ucm-hidden"
+                    aria-label="Configure app authentication"
+                    data-tooltip="Configure app authentication"
+                    hidden>
+                <i class="p-icon--settings"></i>
+                <span class="p-tooltip__message">Configure app authentication</span>
+            </button>
             <span class="ucm-session-chip" id="sessionChip" title="Console locks after 15 minutes without activity">
                 <i class="p-icon--clock"></i><span id="sessionChipText">active</span>
             </span>
@@ -864,6 +872,7 @@
 
 <div class="ucm-toasts" id="toasts" aria-live="polite"></div>
 
+<script src="app-quirks.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

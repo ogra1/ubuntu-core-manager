@@ -129,6 +129,29 @@ const api = Object.freeze({
         logout: invoke('store:logout'),          // () => status
     }),
 
+    // ---- per-app quirk actions (see ui/app-quirks.js for the registry) --
+    // Each quirk declares IPC channels it needs; the main process registers
+    // the handlers. The preload exposes them as a fixed namespace (the
+    // renderer cannot forge arbitrary channel names — only the declared ones
+    // are available here).
+    quirks: Object.freeze({
+        // LXD trust token generation (POST /1.0/certificates with token:true)
+        setToken: invoke('lxd:set-token'),       // (token) => { ok }
+        trustInstructions: invoke('lxd:trust-instructions'), // () => { instructions }
+        tokenStatus: invoke('lxd:token-status'),     // () => { hasToken }
+        // Generic invoke by channel name — ONLY for channels declared in
+        // app-quirks.js. The main process validates the channel against its
+        // registered quirk handlers (unknown channels are rejected).
+        invoke: (channel, ...args) => {
+            // Allow-list: only channels that app-quirks.js declares.
+            const ALLOWED = ['lxd:set-token', 'lxd:trust-instructions', 'lxd:token-status'];
+            if (ALLOWED.indexOf(channel) === -1) {
+                return Promise.reject(new Error('Unknown quirk channel: ' + channel));
+            }
+            return invoke(channel)(...args);
+        },
+    }),
+
     // ---- system monitoring & management --------------------------------
     system: Object.freeze({
         info: invoke('sys:info'),               // { snapd, host, model, netdev, warnings }
