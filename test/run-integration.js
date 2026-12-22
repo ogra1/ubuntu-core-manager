@@ -3165,8 +3165,8 @@ function ok(name, cond, extra = '') {
         ok('C: the protocol upgrade http->https is present',
             /targetProtocol === 'https:' && lu\.protocol === 'http:'/.test(srcMain)
             && /lu\.protocol = 'https:'/.test(srcMain));
-        ok('C: the call site passes the proxy protocol',
-            /const proxyProto = serverOptions \? 'https:' : 'http:'/.test(srcMain)
+        ok('C: the call site passes the proxy protocol (always https)',
+            /const proxyProto = 'https:'/.test(srcMain)
             && /lpRepointLocation\(ur\.headers\.location, req\.headers\.host, selfOrigin, proxyProto\)/.test(srcMain));
         // Functional: a loopback http redirect IS upgraded when targetProtocol is https
         ok('C: lpRepointLocation upgrades http->https for a loopback redirect',

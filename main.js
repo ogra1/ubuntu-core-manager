@@ -577,7 +577,9 @@ function trustPageHtml(dark, consoleUrl) {
          background:${t.bg}; line-height:1.5; }
   .wrap { max-width: 46rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
   .brand { display:flex; align-items:center; gap:.75rem; margin-bottom:1.5rem; }
-  .brand .dot { width:2.25rem; height:2.25rem; border-radius:50%; background:#e95420; }
+  .brand .dot { width:2.25rem; height:2.25rem; border-radius:50%; background:#e95420;
+    display:flex; align-items:center; justify-content:center; }
+  .brand .dot svg { width:1.4rem; height:1.4rem; }
   h1 { font-size:1.4rem; font-weight:400; margin:0; }
   .lead { color:${t.muted}; margin:.25rem 0 1.5rem; }
   .card { background:${t.card}; border:1px solid ${t.border}; border-radius:.5rem;
@@ -611,7 +613,7 @@ function trustPageHtml(dark, consoleUrl) {
 </head>
 <body>
 <div class="wrap">
-  <div class="brand"><div class="dot"></div><h1>Ubuntu Core Manager</h1></div>
+  <div class="brand"><div class="dot"><svg viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg"><g transform="translate(128,128)"><line x1="0" y1="-36" x2="0" y2="-72" stroke="#fff" stroke-width="14" stroke-linecap="round"/><line x1="0" y1="36" x2="0" y2="72" stroke="#fff" stroke-width="14" stroke-linecap="round"/><line x1="-36" y1="0" x2="-72" y2="0" stroke="#fff" stroke-width="14" stroke-linecap="round"/><line x1="36" y1="0" x2="72" y2="0" stroke="#fff" stroke-width="14" stroke-linecap="round"/><circle cx="0" cy="-72" r="18" fill="#fff"/><circle cx="0" cy="72" r="18" fill="#fff"/><circle cx="-72" cy="0" r="18" fill="#fff"/><circle cx="72" cy="0" r="18" fill="#fff"/><circle r="36" fill="#fff"/></g></svg></div><h1>Ubuntu Core Manager</h1></div>
   <p class="lead">This device serves its management console over an encrypted
   connection signed by a <strong>local certificate authority</strong>. To remove
   the browser warning, trust that local CA <strong>once</strong> on this
@@ -729,20 +731,18 @@ function trustPageHtml(dark, consoleUrl) {
 // throws: a TLS failure must not take the whole remote frontend down.
 function ensureTlsMaterial() {
     if (tlsMaterialExists()) return tlsPaths();
-    try {
-        const ips = [];
-        const ifaces = os.networkInterfaces();
-        for (const name of Object.keys(ifaces)) {
-            for (const a of (ifaces[name] || [])) {
-                if (a && !a.internal) ips.push(a.address);
-            }
+    const ips = [];
+    const ifaces = os.networkInterfaces();
+    for (const name of Object.keys(ifaces)) {
+        for (const a of (ifaces[name] || [])) {
+            if (a && !a.internal) ips.push(a.address);
         }
-        return generateTlsMaterial(os.hostname(), ips);
-    } catch (e) {
-        console.error('UCM TLS material generation failed (falling back to plain HTTP):',
-            (e && e.message) || e);
-        return null;
     }
+    // TLS is MANDATORY for the remote frontend — no plain-HTTP fallback.
+    // If generation fails, the remote frontend refuses to start (the error
+    // propagates up through initRemote and crashes the process with a clear
+    // message). The kiosk mode is unaffected (it doesn't use TLS material).
+    return generateTlsMaterial(os.hostname(), ips);
 }
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64 };
 function hashPassword(password, salt) {
@@ -5187,10 +5187,10 @@ function initRemote() {
     // LXD bearer token: read from $SNAP_COMMON/ucm-tls/lxd-bearer-token if
     // it exists. The user sets it via the quirk panel (paste the token from
     // 'lxc auth identity token issue'). No cert generation needed.
-    const serverOptions = tls
-        ? { key: fs.readFileSync(tls.leafKey), cert: fs.readFileSync(tls.leafPem) }
-        : null;
-    const createServerFn = serverOptions ? https.createServer : http.createServer;
+    // TLS is mandatory: serverOptions is always set (ensureTlsMaterial throws
+    // on failure, so we never reach here with tls === null).
+    const serverOptions = { key: fs.readFileSync(tls.leafKey), cert: fs.readFileSync(tls.leafPem) };
+    const createServerFn = https.createServer;
 
     // Build ONE per-app proxy server for local page `idx` (entry = the page).
     // Returns the http.Server (not yet listening) or null on a bad URL.
@@ -5254,7 +5254,7 @@ function initRemote() {
                     // Pass the proxy's own protocol so a re-pointed redirect
                     // is upgraded http->https (mixed-content fix: the browser
                     // blocks http:// targets under an https console).
-                    const proxyProto = serverOptions ? 'https:' : 'http:';
+                    const proxyProto = 'https:'; // TLS is mandatory
                     ur.headers.location = lpRepointLocation(ur.headers.location, req.headers.host, selfOrigin, proxyProto);
                 }
                 const ct = ur.headers['content-type'];
@@ -5662,9 +5662,7 @@ function initRemote() {
     }
 
     server.listen(PORT, HOST, () => {
-        const scheme = serverOptions ? 'https' : 'http';
-        console.log('UCM remote frontend listening on ' + scheme + '://' + HOST + ':' + PORT + '/  (ws: /ws)'
-            + (serverOptions ? '  [TLS: local CA + device leaf]' : '  [NO TLS — plain HTTP, material unavailable]'));
+        console.log('UCM remote frontend listening on https://' + HOST + ':' + PORT + '/  (ws: /ws)  [TLS: local CA + device leaf]');
         // arm the watchdog for the remote session like the kiosk does
         ipfwdApplyPref();
     });
@@ -5682,10 +5680,10 @@ function initRemote() {
     // page, downloads + trusts the CA, then clicks through to the secure
     // console. It serves NO console surface (no /ws, no IPC, no local pages)
     // — only the static trust material — so the attack surface is minimal.
-    // When there is no TLS material the main server is already plain HTTP and
-    // this listener is not started (nothing to onboard to).
+    // The onboarding server is ALWAYS started (TLS is mandatory, so there is
+    // always material to onboard to). It is the ONLY plain-HTTP surface.
     let onboardingServer = null;
-    if (serverOptions) {
+    {
         const ONBOARD_PORT = parseInt(process.env.UCM_REMOTE_ONBOARD_PORT || String(PORT + 1), 10);
         onboardingServer = http.createServer((req, res) => {
             const u = new URL(req.url, 'http://localhost');
