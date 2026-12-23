@@ -5008,14 +5008,19 @@ function initRemote() {
         '.ico': 'image/x-icon',
     };
 
-    // ---- the session runtime: push -> the connected ws client ----------
-    // Single-session model (decided): at most one remote client at a time.
-    // `remoteClient` is the currently-connected websocket (or null).
-    let remoteClient = null;
+    // ---- the session runtime: push -> all connected ws clients ----------
+    // Multi-session model: multiple browsers can be connected simultaneously
+    // (the user may test in two browsers, or a second admin may connect).
+    // Each client gets the same pushes (shared auth state). A toast notifies
+    // existing sessions when a new one connects (awareness / forensics).
+    const remoteClients = new Set();
     const push = (channel, payload) => {
-        if (remoteClient && remoteClient.readyState === 1 /* OPEN */) {
-            try { remoteClient.send(JSON.stringify({ __push: channel, payload })); }
-            catch { /* a dead socket is cleaned up by its close handler */ }
+        const msg = JSON.stringify({ __push: channel, payload });
+        for (const client of remoteClients) {
+            if (client.readyState === 1 /* OPEN */) {
+                try { client.send(msg); }
+                catch { remoteClients.delete(client); }
+            }
         }
     };
     const { guard, requireAuth, pushAuthStatus, armInactivity } = createSessionRuntime(push);
@@ -5604,13 +5609,47 @@ function initRemote() {
     // storm through the frontend). With noServer we own the routing:
     // /ws -> the UCM session, /lp/<n>/... -> the app's ws tunnel.
     const wss = new WebSocketServer({ noServer: true });
-    wss.on('connection', (ws) => {
-        // single session: a new connection REPLACES the old one (the kiosk is
-        // single-user; a second browser takes over rather than racing).
-        if (remoteClient && remoteClient !== ws) {
-            try { remoteClient.close(4000, 'replaced by a new remote session'); } catch { /* noop */ }
+    wss.on('connection', (ws, req) => {
+        // Multi-session: every connection is accepted (no kick). Log the
+        // connection for forensics (timestamp, remote IP, user-agent).
+        const remoteAddr = (req.socket && req.socket.remoteAddress) || 'unknown';
+        const userAgent = (req.headers && req.headers['user-agent']) || 'unknown';
+        const ts = new Date().toISOString();
+        console.log('UCM remote: session connected [' + ts + '] from ' + remoteAddr + ' (' + userAgent + ') — ' + remoteClients.size + ' active session(s)');
+
+        remoteClients.add(ws);
+
+        // Notify ALL existing sessions that a new one connected (awareness
+        // toast — so the user knows if someone else grabbed the password).
+        // Small delay: if both browsers connect simultaneously (within ms),
+        // the first browser's wire() may not have subscribed yet. 200ms is
+        // imperceptible to the user but gives the receiver time to boot.
+        if (remoteClients.size > 1) {
+            const notice = JSON.stringify({
+                __push: 'session-notice',
+                payload: { type: 'connected', count: remoteClients.size, remoteAddr, ts },
+            });
+            setTimeout(() => {
+                for (const c of remoteClients) {
+                    if (c !== ws && c.readyState === 1) {
+                        try { c.send(notice); } catch { remoteClients.delete(c); }
+                    }
+                }
+            }, 200);
         }
-        remoteClient = ws;
+
+        // Heartbeat: ping every 30s to keep the connection alive through
+        // idle periods (intermediate proxies/firewalls may close idle ws
+        // connections). The browser's ws library auto-responds with pong.
+        // If a pong is not received within the next cycle, terminate.
+        let alive = true;
+        ws.on('pong', () => { alive = true; });
+        const pingTimer = setInterval(() => {
+            if (!alive) { clearInterval(pingTimer); try { ws.terminate(); } catch { /* noop */ } return; }
+            alive = false;
+            try { ws.ping(); } catch { /* noop */ }
+        }, 30000);
+
         // greet with the current auth status + the remote flag (the UI reads
         // it to suppress the keymap-gated setup step and to frame local pages
         // through the proxy).
@@ -5642,8 +5681,27 @@ function initRemote() {
                 if (activityHandler) activityHandler();
             }
         });
-        ws.on('close', () => { if (remoteClient === ws) remoteClient = null; });
-        ws.on('error', () => { /* the close handler cleans up */ });
+        ws.on('close', () => {
+            clearInterval(pingTimer);
+            remoteClients.delete(ws);
+            const tsClose = new Date().toISOString();
+            console.log('UCM remote: session disconnected [' + tsClose + '] from ' + remoteAddr + ' — ' + remoteClients.size + ' active session(s)');
+            // Notify remaining sessions
+            if (remoteClients.size >= 1) {
+                const notice = JSON.stringify({
+                    __push: 'session-notice',
+                    payload: { type: 'disconnected', count: remoteClients.size, remoteAddr, ts: tsClose },
+                });
+                for (const c of remoteClients) {
+                    if (c.readyState === 1) {
+                        try { c.send(notice); } catch { remoteClients.delete(c); }
+                    }
+                }
+            }
+        });
+        ws.on('error', (e) => {
+            console.log('UCM remote: ws error from ' + remoteAddr + ': ' + ((e && e.message) || e));
+        });
     });
 
     // ---- the ONE upgrade router (ordered: /ws first, then /lp/<n>/) -----

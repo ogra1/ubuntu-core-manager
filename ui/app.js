@@ -6164,6 +6164,23 @@ function wire() {
 
     // main push events (local lock)
     core.auth.onStatusChanged((p) => applyAuthPayload(p));
+    // Multi-session awareness: toast when a second remote session connects
+    // or disconnects (forensics + shoulder-surfing detection).
+    if (core.machine && core.machine.onSessionNotice) {
+        core.machine.onSessionNotice((p) => {
+            if (!p) return;
+            if (p.type === 'connected') {
+                toast('caution', 'Remote session',
+                    'A second remote session connected from ' + (p.remoteAddr || 'unknown') +
+                    ' (' + p.count + ' total).');
+            } else if (p.type === 'disconnected') {
+                if (p.count >= 1) {
+                    toast('positive', 'Remote session',
+                        'A remote session from ' + (p.remoteAddr || 'unknown') + ' disconnected.');
+                }
+            }
+        });
+    }
 
     // settings: guarded local-admin reset (re-confirms the current password)
     $('#resetForm').addEventListener('submit', (e) => {

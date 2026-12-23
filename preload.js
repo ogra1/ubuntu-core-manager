@@ -243,6 +243,13 @@ const api = Object.freeze({
             ipcRenderer.on('system:journal-line', listener);
             return () => ipcRenderer.removeListener('system:journal-line', listener);
         },
+        // Multi-session awareness: fires when a second remote session connects
+        // or disconnects (remote mode only; never fires in the kiosk).
+        onSessionNotice: (cb) => {
+            const listener = (_e, payload) => { try { cb(payload); } catch { /* noop */ } };
+            ipcRenderer.on('session-notice', listener);
+            return () => ipcRenderer.removeListener('session-notice', listener);
+        },
         // Snapd refresh schedule (core 'refresh.schedule' option; '' = default).
         refreshRead: invoke('system:refresh-read'),      // -> { value:string|null, valid:boolean }
         refreshWrite: invoke('system:refresh-write'),    // (value) -> async snapd change (wait + settle like other conf writes)

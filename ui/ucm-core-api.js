@@ -211,6 +211,7 @@ function buildUcmCoreApi(transport) {
             journalFollow: invoke('system:journal-follow'),  // (opts) -> { started }
             journalStop: invoke('system:journal-stop'),      // -> { stopped }
             onJournalLine: (cb) => on('system:journal-line', cb),
+            onSessionNotice: (cb) => on('session-notice', cb),
             refreshRead: invoke('system:refresh-read'),      // -> { value, valid }
             refreshWrite: invoke('system:refresh-write'),    // (value)
             refreshHoldRead: invoke('system:refresh-hold-read'), // -> { active, hold }
