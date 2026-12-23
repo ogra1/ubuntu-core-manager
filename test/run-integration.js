@@ -2860,7 +2860,7 @@ function ok(name, cond, extra = '') {
     console.log('\n[25] local-page per-app port proxy (remote mode, round LP6)');
     // The replacement for the /lp/<n>/ sub-path proxy: each local page that
     // blocks framing gets its OWN UCM-bound port (base + idx, base from
-    // UCM_PROXY_PORT_BASE, default 8550). The app sits at the ROOT of its own
+    // UCM_PROXY_PORT_BASE, default 18550). The app sits at the ROOT of its own
     // origin, so root-relative paths just work and each app gets isolated
     // storage. Only three things still need handling (browser-verified): the
     // framing headers (stripped), a Blazor <base href="~/"> (lpFixBaseTag —
@@ -2872,17 +2872,17 @@ function ok(name, cond, extra = '') {
     // by test/etv-ws-e2e.js + the device.
     {
         // --- lpProxyPortBase / lpProxyPortFor: the port allocation ---
-        ok('lpProxyPortBase: the default base is 8550 (away from snap-common ports)',
-            m.lpProxyPortBase() === 8550);
+        ok('lpProxyPortBase: the default base is 18550 (away from snap-common ports)',
+            m.lpProxyPortBase() === 18550);
         ok('lpProxyPortFor: port = base + idx',
-            m.lpProxyPortFor(0) === 8550 && m.lpProxyPortFor(3) === 8553
+            m.lpProxyPortFor(0) === 18550 && m.lpProxyPortFor(3) === 18553
             && m.lpProxyPortFor(0, 9000) === 9000 && m.lpProxyPortFor(2, 9000) === 9002);
         ok('lpProxyPortBase: an explicit base is honoured',
             (function () { const old = process.env.UCM_PROXY_PORT_BASE; process.env.UCM_PROXY_PORT_BASE = '9100';
                 try { return m.lpProxyPortBase() === 9100; } finally { if (old === undefined) delete process.env.UCM_PROXY_PORT_BASE; else process.env.UCM_PROXY_PORT_BASE = old; } })());
         ok('lpProxyPortBase: a junk/invalid base falls back to the default',
             (function () { const old = process.env.UCM_PROXY_PORT_BASE; process.env.UCM_PROXY_PORT_BASE = 'abc';
-                try { return m.lpProxyPortBase() === 8550; } finally { if (old === undefined) delete process.env.UCM_PROXY_PORT_BASE; else process.env.UCM_PROXY_PORT_BASE = old; } })());
+                try { return m.lpProxyPortBase() === 18550; } finally { if (old === undefined) delete process.env.UCM_PROXY_PORT_BASE; else process.env.UCM_PROXY_PORT_BASE = old; } })());
 
         // --- lpShouldProxy: https (self-signed cert) ALWAYS proxies ---
         // A browser iframe can never accept a self-signed cert (the interstitial

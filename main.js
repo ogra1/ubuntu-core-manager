@@ -4749,7 +4749,7 @@ function lpBlocksFraming(headers) {
  *      /lp/<n>/ sub-path proxy.
  *
  *      WHY: the sub-path proxy frames every local page under ONE shared
- *      origin (the UCM frontend's :8443), so all framed apps collide on
+ *      origin (the UCM frontend's :8765), so all framed apps collide on
  *      localStorage / cookies, and every absolute asset path / <base> /
  *      redirect has to be rewritten to carry the /lp/<n>/ prefix. The
  *      per-app port proxy gives each local page its OWN UCM-bound port
@@ -4786,11 +4786,12 @@ function lpBlocksFraming(headers) {
  *      Pure functions, unit-tested in test/run-integration.js [25].
  * ------------------------------------------------------------------ */
 
-// The default base port for the per-app proxies. 8550 is deliberately away
+// The default base port for the per-app proxies. 18550 is deliberately away
 // from the ports snaps commonly use (3000/5000/8000/8080) and from UCM's own
-// 8443. Configurable via UCM_PROXY_PORT_BASE. LOCAL_PAGES_MAX (10) ports are
-// allocated: base .. base+9.
-const LP_PROXY_PORT_DEFAULT = 8550;
+// remote console port (8765) — a 5-digit range far less likely to clash
+// with webapp ports than the old 8xxx range. Configurable via
+// UCM_PROXY_PORT_BASE. LOCAL_PAGES_MAX (10) ports are allocated: base .. base+9.
+const LP_PROXY_PORT_DEFAULT = 18550;
 
 // The configured base port (env override, else the default). Pure.
 function lpProxyPortBase() {
@@ -4989,7 +4990,7 @@ function initRemote() {
 
     const ROOT = __dirname;                      // the repo root (ui/, build/ live here)
     const UI_DIR = path.join(ROOT, 'ui');
-    const PORT = parseInt(process.env.UCM_REMOTE_PORT || '8443', 10);
+    const PORT = parseInt(process.env.UCM_REMOTE_PORT || '8765', 10);
     const HOST = process.env.UCM_REMOTE_HOST || '0.0.0.0';
 
     const MIME = {
@@ -5140,7 +5141,7 @@ function initRemote() {
 
     // ---- the per-app port proxies (remote mode only) -------------------
     // One http.Server per local page, bound to 0.0.0.0:<base+idx> (base from
-    // UCM_PROXY_PORT_BASE, default 8550). Each reverse-proxies ALL requests to
+    // UCM_PROXY_PORT_BASE, default 18550). Each reverse-proxies ALL requests to
     // that page's loopback target, strips the framing headers, re-points
     // same-app absolute redirects at the proxy's own host:port, fixes a Blazor
     // <base href="~/"> in text/html responses, and STREAMS everything else
@@ -5185,8 +5186,8 @@ function initRemote() {
     // it is just not encrypted (the honest degradation; logged loudly).
     // Resolved ONCE here (before buildLpProxyServer + the main server) so the
     // per-app proxies can ALSO serve TLS with the SAME leaf cert (an X.509
-    // SAN is host-based, not port-based — one cert covers :8443 and the
-    // :8550+ proxy ports), which is what keeps an https console from framing
+    // SAN is host-based, not port-based — one cert covers :8765 and the
+    // :18550+ proxy ports), which is what keeps an https console from framing
     // http:// proxies as mixed content.
     const tls = ensureTlsMaterial();
     // LXD bearer token: read from $SNAP_COMMON/ucm-tls/lxd-bearer-token if
