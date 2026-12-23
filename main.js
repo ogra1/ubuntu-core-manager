@@ -450,6 +450,87 @@ function tlsMaterialExists() {
     } catch { return false; }
 }
 
+// True when the leaf cert's SAN has drifted from what the current hostname +
+// interface IPs would produce. Used by ensureTlsMaterial() to self-heal when
+// the device hostname changes or the LAN IP changes (DHCP lease renewal, etc).
+// Reads the existing leaf, extracts its SAN, compares to tlsSanEntries().
+// Returns true if regeneration is needed, false if the SAN is still correct.
+function tlsLeafNeedsRegeneration() {
+    const p = tlsPaths();
+    try {
+        // Read the current leaf cert and extract its SAN
+        const leafPem = fs.readFileSync(p.leafPem, 'utf8');
+        const cert = new (require('crypto').X509Certificate)(leafPem);
+        const sanStr = cert.subjectAltName || '';
+        
+        // Parse the SAN string into {dns, hosts} sets.
+        // X509Certificate.subjectAltName formats IPs as 'IP Address:x.x.x.x' (with
+        // spaces + 'Address' prefix), but we generate with 'IP:x.x.x.x'. Handle both.
+        const currentDns = new Set();
+        const currentHosts = new Set();
+        for (const part of sanStr.split(',')) {
+            const trimmed = part.trim();
+            if (trimmed.startsWith('DNS:')) {
+                currentDns.add(trimmed.slice(4).toLowerCase());
+            } else if (trimmed.startsWith('IP Address:')) {
+                currentHosts.add(trimmed.slice(11));
+            } else if (trimmed.startsWith('IP:')) {
+                currentHosts.add(trimmed.slice(3));
+            }
+        }
+        
+        // Compute what the SAN SHOULD be right now
+        const ips = [];
+        const ifaces = os.networkInterfaces();
+        for (const name of Object.keys(ifaces)) {
+            for (const a of (ifaces[name] || [])) {
+                if (a && !a.internal) ips.push(a.address);
+            }
+        }
+        const expected = tlsSanEntries(os.hostname(), ips);
+        const expectedDns = new Set(expected.dns.map((d) => d.toLowerCase()));
+        const expectedHosts = new Set(expected.hosts);
+        
+        // Normalize IPv6 addresses for comparison (lowercase + expand to full form).
+        // X509Certificate formats IPs as 'IP Address:x.x.x.x' with uppercase hex +
+        // full form (0:0:0:0:0:0:0:1), but os.networkInterfaces() returns lowercase
+        // + compressed form (::1). Normalize both to a canonical form before comparing.
+        const normalizeIp = (addr) => {
+            if (!addr.includes(':')) return addr; // IPv4: as-is
+            addr = addr.toLowerCase();
+            if (addr.includes('::')) {
+                // Expand '::' compression
+                const [left, right] = addr.split('::');
+                const leftGroups = left ? left.split(':') : [];
+                const rightGroups = right ? right.split(':') : [];
+                const missing = 8 - leftGroups.length - rightGroups.length;
+                const middle = Array(missing).fill('0');
+                const groups = [...leftGroups, ...middle, ...rightGroups];
+                return groups.map((g) => g.padStart(4, '0')).join(':');
+            }
+            // Already full form: just ensure 4 chars per group
+            return addr.split(':').map((g) => g.padStart(4, '0')).join(':');
+        };
+        const normalizedCurrentHosts = new Set([...currentHosts].map(normalizeIp));
+        const normalizedExpectedHosts = new Set([...expectedHosts].map(normalizeIp));
+        
+        // Compare: if either set differs, regeneration is needed
+        if (currentDns.size !== expectedDns.size) return true;
+        if (normalizedCurrentHosts.size !== normalizedExpectedHosts.size) return true;
+        for (const d of expectedDns) {
+            if (!currentDns.has(d)) return true;
+        }
+        for (const h of normalizedExpectedHosts) {
+            if (!normalizedCurrentHosts.has(h)) return true;
+        }
+        return false;
+    } catch (e) {
+        // Parse error or missing file: assume regeneration is needed
+        console.error('UCM TLS: could not read leaf SAN for drift check:', e.message);
+        return true;
+    }
+}
+
 // The SAN list for the leaf: the device hostname (+ .local for mDNS) and
 // every non-internal IPv4/IPv6 address the machine currently has. Pure
 // enough to unit-test (the IP enumeration is injected).
@@ -730,7 +811,54 @@ function trustPageHtml(dark, consoleUrl) {
 // container — in which case the caller falls back to plain HTTP). Never
 // throws: a TLS failure must not take the whole remote frontend down.
 function ensureTlsMaterial() {
-    if (tlsMaterialExists()) return tlsPaths();
+    if (tlsMaterialExists()) {
+        // Self-heal: if the leaf's SAN has drifted (hostname changed, IP changed),
+        // regenerate the leaf only (CA untouched — no re-trust needed).
+        if (tlsLeafNeedsRegeneration()) {
+            console.log('UCM TLS: leaf SAN drifted from current hostname/IPs — regenerating leaf');
+            const ips = [];
+            const ifaces = os.networkInterfaces();
+            for (const name of Object.keys(ifaces)) {
+                for (const a of (ifaces[name] || [])) {
+                    if (a && !a.internal) ips.push(a.address);
+                }
+            }
+            // Regenerate leaf only (CA stays — read the existing CA key/cert)
+            const { execFileSync } = require('child_process');
+            const p = tlsPaths();
+            const san = tlsSanEntries(os.hostname(), ips);
+            const sanCfg = tlsSanConfig(san);
+            
+            // Leaf key + CSR, signed by the EXISTING CA
+            const csrPem = path.join(p.dir, 'leaf.csr');
+            const extCfg = path.join(p.dir, 'leaf-ext.cnf');
+            fs.writeFileSync(extCfg,
+                '[v3_req]\n' +
+                'subjectAltName = ' + sanCfg + '\n' +
+                'basicConstraints = CA:FALSE\n' +
+                'keyUsage = critical, digitalSignature, keyEncipherment\n' +
+                'extendedKeyUsage = serverAuth\n', { mode: 0o600 });
+            execFileSync('openssl', ['req', '-newkey', 'rsa:2048', '-nodes',
+                '-keyout', p.leafKey, '-out', csrPem,
+                '-subj', '/CN=' + (san.dns[0] || 'ucm') + '/O=Ubuntu Core Manager'],
+                { stdio: ['ignore', 'ignore', 'pipe'] });
+            execFileSync('openssl', ['x509', '-req', '-in', csrPem,
+                '-CA', p.caPem, '-CAkey', p.caKey, '-CAcreateserial',
+                '-out', p.leafPem, '-days', String(TLS_LEAF_DAYS),
+                '-extfile', extCfg, '-extensions', 'v3_req'],
+                { stdio: ['ignore', 'ignore', 'pipe'] });
+            
+            // tidy the CSR + ext config
+            try { fs.unlinkSync(csrPem); } catch { /* noop */ }
+            try { fs.unlinkSync(extCfg); } catch { /* noop */ }
+            
+            // 0600 the private key
+            try { fs.chmodSync(p.leafKey, 0o600); } catch { /* best effort */ }
+            
+            console.log('UCM TLS: leaf regenerated (CA untouched — no re-trust needed)');
+        }
+        return tlsPaths();
+    }
     const ips = [];
     const ifaces = os.networkInterfaces();
     for (const name of Object.keys(ifaces)) {
@@ -3694,7 +3822,7 @@ const api = {
     // remote-mode per-app port proxy (section 11c; test [25])
     lpProxyPortBase, lpProxyPortFor, lpShouldProxy, lpRepointLocation, lpFixBaseTag,
     // remote-mode TLS material (local CA + device leaf; test [27])
-    tlsDir, tlsPaths, tlsMaterialExists, tlsSanEntries, tlsSanConfig, generateTlsMaterial, ensureTlsMaterial, trustPageHtml,
+    tlsDir, tlsPaths, tlsMaterialExists, tlsLeafNeedsRegeneration, tlsSanEntries, tlsSanConfig, generateTlsMaterial, ensureTlsMaterial, trustPageHtml,
     // store auth (optional, volatile)
     storeLogin, storeLogout,
 
