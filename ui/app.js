@@ -4639,6 +4639,12 @@ function updateTopbarLpReload() {
     }
 }
 async function loadSystem() {
+    // REMOTE: the keyboard layout card is hidden — keymap handling is done
+    // by ubuntu-frame (the Wayland compositor), which is not available in
+    // remote mode. The card would be non-functional (the keymaps:* IPC
+    // channels are omitted in remote mode).
+    const kmCard = document.getElementById('keymapCard');
+    if (kmCard) kmCard.classList.toggle('ucm-hidden', !!window.ucmRemote);
     // Refresh schedule (core config; the shape-robust read lives in main.js).
     const inp = $('#refreshInput'); const now = $('#refreshNow'); const msg = $('#refreshMsg');
     if (inp) inp.disabled = true;
